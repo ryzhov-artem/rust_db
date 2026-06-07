@@ -2,7 +2,8 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use rustdb_protocol::{
-    AttributeMap, AttributeValue, ErrorKind, Key, ProtocolError, TableDefinition,
+    AttributeMap, AttributeValue, ErrorKind, IndexProjection, Key, KeySchema, ProtocolError,
+    SecondaryIndexDefinition, TableDefinition,
 };
 use rustdb_storage::{OperationResult, ReadPage, SortKeyCondition, Storage, StorageResult};
 
@@ -15,12 +16,25 @@ pub struct MemoryStorage {
 struct MemoryTable {
     definition: TableDefinition,
     items: BTreeMap<CanonicalKey, StoredItem>,
+    indexes: BTreeMap<String, MemoryIndex>,
 }
 
 #[derive(Debug, Clone)]
 struct StoredItem {
     key: Key,
     item: AttributeMap,
+}
+
+#[derive(Debug)]
+struct MemoryIndex {
+    definition: SecondaryIndexDefinition,
+    entries: BTreeMap<IndexEntryKey, CanonicalKey>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct IndexEntryKey {
+    index_key: CanonicalKey,
+    table_key: CanonicalKey,
 }
 
 impl MemoryStorage {
@@ -38,11 +52,26 @@ impl Storage for MemoryStorage {
             ));
         }
 
+        let indexes = definition
+            .secondary_indexes()
+            .cloned()
+            .map(|definition| {
+                (
+                    definition.name.clone(),
+                    MemoryIndex {
+                        definition,
+                        entries: BTreeMap::new(),
+                    },
+                )
+            })
+            .collect();
+
         self.tables.insert(
             definition.name.clone(),
             MemoryTable {
                 definition,
                 items: BTreeMap::new(),
+                indexes,
             },
         );
         Ok(OperationResult::new(()))
@@ -71,9 +100,12 @@ impl Storage for MemoryStorage {
             .tables
             .get_mut(table_name)
             .ok_or_else(|| table_not_found(table_name))?;
-        table
-            .items
-            .insert(CanonicalKey::try_from(&key)?, StoredItem { key, item });
+        let table_key = CanonicalKey::try_from(&key)?;
+        if let Some(old) = table.items.get(&table_key).cloned() {
+            remove_index_entries(table, &table_key, &old.item)?;
+        }
+        add_index_entries(table, &table_key, &item)?;
+        table.items.insert(table_key, StoredItem { key, item });
         Ok(OperationResult::new(()))
     }
 
@@ -94,14 +126,17 @@ impl Storage for MemoryStorage {
             .get_mut(table_name)
             .ok_or_else(|| table_not_found(table_name))?;
         let key = CanonicalKey::try_from(key)?;
-        Ok(OperationResult::new(
-            table.items.remove(&key).map(|stored| stored.item),
-        ))
+        let stored = table.items.remove(&key);
+        if let Some(stored) = &stored {
+            remove_index_entries(table, &key, &stored.item)?;
+        }
+        Ok(OperationResult::new(stored.map(|stored| stored.item)))
     }
 
     fn scan(
         &self,
         table_name: &str,
+        index_name: Option<&str>,
         exclusive_start_key: Option<&Key>,
         limit: Option<usize>,
     ) -> StorageResult<ReadPage> {
@@ -112,9 +147,13 @@ impl Storage for MemoryStorage {
         let start = exclusive_start_key
             .map(CanonicalKey::try_from)
             .transpose()?;
-        let values = table.items.iter().collect::<Vec<_>>();
+        let values = match index_name {
+            Some(index_name) => index_scan_values(table, index_name)?,
+            None => table.items.iter().collect::<Vec<_>>(),
+        };
         Ok(OperationResult::new(page_values(
             &table.definition,
+            index_name,
             values,
             start.as_ref(),
             limit,
@@ -124,6 +163,7 @@ impl Storage for MemoryStorage {
     fn query(
         &self,
         table_name: &str,
+        index_name: Option<&str>,
         partition: &AttributeValue,
         sort_condition: Option<&SortKeyCondition>,
         scan_index_forward: bool,
@@ -139,16 +179,19 @@ impl Storage for MemoryStorage {
             .map(CanonicalKey::try_from)
             .transpose()?;
 
-        let mut items = table
-            .items
-            .iter()
-            .filter(|(key, _)| {
-                key.partition == partition
-                    && sort_condition
-                        .map(|condition| sort_matches(key.sort.as_ref(), condition))
-                        .unwrap_or(true)
-            })
-            .collect::<Vec<_>>();
+        let mut items = match index_name {
+            Some(index_name) => index_query_values(table, index_name, &partition, sort_condition)?,
+            None => table
+                .items
+                .iter()
+                .filter(|(key, _)| {
+                    key.partition == partition
+                        && sort_condition
+                            .map(|condition| sort_matches(key.sort.as_ref(), condition))
+                            .unwrap_or(true)
+                })
+                .collect::<Vec<_>>(),
+        };
 
         if !scan_index_forward {
             items.reverse();
@@ -156,6 +199,7 @@ impl Storage for MemoryStorage {
 
         Ok(OperationResult::new(page_values(
             &table.definition,
+            index_name,
             items,
             start.as_ref(),
             limit,
@@ -163,8 +207,63 @@ impl Storage for MemoryStorage {
     }
 }
 
+fn add_index_entries(
+    table: &mut MemoryTable,
+    table_key: &CanonicalKey,
+    item: &AttributeMap,
+) -> Result<(), ProtocolError> {
+    for index in table.indexes.values_mut() {
+        if let Some(index_key) = index_key_from_item(&index.definition.key_schema, item)? {
+            index.entries.insert(
+                IndexEntryKey {
+                    index_key: CanonicalKey::try_from(&index_key)?,
+                    table_key: table_key.clone(),
+                },
+                table_key.clone(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn remove_index_entries(
+    table: &mut MemoryTable,
+    table_key: &CanonicalKey,
+    item: &AttributeMap,
+) -> Result<(), ProtocolError> {
+    for index in table.indexes.values_mut() {
+        if let Some(index_key) = index_key_from_item(&index.definition.key_schema, item)? {
+            index.entries.remove(&IndexEntryKey {
+                index_key: CanonicalKey::try_from(&index_key)?,
+                table_key: table_key.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn index_key_from_item(
+    schema: &KeySchema,
+    item: &AttributeMap,
+) -> Result<Option<Key>, ProtocolError> {
+    let Some(partition) = item.get(&schema.partition_key).cloned() else {
+        return Ok(None);
+    };
+    let sort = match &schema.sort_key {
+        Some(sort_key) => match item.get(sort_key).cloned() {
+            Some(value) => Some(value),
+            None => return Ok(None),
+        },
+        None => None,
+    };
+    let key = Key::new(partition, sort);
+    CanonicalKey::try_from(&key)?;
+    Ok(Some(key))
+}
+
 fn page_values(
     definition: &TableDefinition,
+    index_name: Option<&str>,
     values: Vec<(&CanonicalKey, &StoredItem)>,
     exclusive_start_key: Option<&CanonicalKey>,
     limit: Option<usize>,
@@ -187,11 +286,124 @@ fn page_values(
     ReadPage {
         items: page
             .into_iter()
-            .map(|(_, stored)| stored.item.clone())
+            .map(|(_, stored)| project_index_item(definition, index_name, &stored.item))
             .collect(),
         scanned_count: limit.min(remaining.len()),
         last_evaluated_key,
     }
+}
+
+fn index_scan_values<'a>(
+    table: &'a MemoryTable,
+    index_name: &str,
+) -> Result<Vec<(&'a CanonicalKey, &'a StoredItem)>, ProtocolError> {
+    let index = table
+        .indexes
+        .get(index_name)
+        .ok_or_else(|| unknown_index(index_name))?;
+    Ok(index_values(table, index))
+}
+
+fn index_query_values<'a>(
+    table: &'a MemoryTable,
+    index_name: &str,
+    partition: &CanonicalAttribute,
+    sort_condition: Option<&SortKeyCondition>,
+) -> Result<Vec<(&'a CanonicalKey, &'a StoredItem)>, ProtocolError> {
+    let index = table
+        .indexes
+        .get(index_name)
+        .ok_or_else(|| unknown_index(index_name))?;
+    Ok(index
+        .entries
+        .iter()
+        .filter(|(entry, _)| {
+            entry.index_key.partition == *partition
+                && sort_condition
+                    .map(|condition| sort_matches(entry.index_key.sort.as_ref(), condition))
+                    .unwrap_or(true)
+        })
+        .filter_map(|(_, table_key)| {
+            table
+                .items
+                .get_key_value(table_key)
+                .map(|(key, stored)| (key, stored))
+        })
+        .collect())
+}
+
+fn index_values<'a>(
+    table: &'a MemoryTable,
+    index: &'a MemoryIndex,
+) -> Vec<(&'a CanonicalKey, &'a StoredItem)> {
+    index
+        .entries
+        .values()
+        .filter_map(|table_key| {
+            table
+                .items
+                .get_key_value(table_key)
+                .map(|(key, stored)| (key, stored))
+        })
+        .collect()
+}
+
+fn project_index_item(
+    definition: &TableDefinition,
+    index_name: Option<&str>,
+    item: &AttributeMap,
+) -> AttributeMap {
+    let Some(index_name) = index_name else {
+        return item.clone();
+    };
+    let Some(index) = definition.secondary_index(index_name) else {
+        return item.clone();
+    };
+
+    match &index.projection {
+        IndexProjection::All => item.clone(),
+        IndexProjection::KeysOnly => project_named_attrs(
+            item,
+            projected_index_key_names(&definition.key_schema, &index.key_schema, &[]),
+        ),
+        IndexProjection::Include(attrs) => project_named_attrs(
+            item,
+            projected_index_key_names(&definition.key_schema, &index.key_schema, attrs),
+        ),
+    }
+}
+
+fn projected_index_key_names(
+    table_key: &KeySchema,
+    index_key: &KeySchema,
+    include: &[String],
+) -> Vec<String> {
+    let mut names = Vec::new();
+    push_unique(&mut names, &table_key.partition_key);
+    if let Some(sort_key) = &table_key.sort_key {
+        push_unique(&mut names, sort_key);
+    }
+    push_unique(&mut names, &index_key.partition_key);
+    if let Some(sort_key) = &index_key.sort_key {
+        push_unique(&mut names, sort_key);
+    }
+    for name in include {
+        push_unique(&mut names, name);
+    }
+    names
+}
+
+fn push_unique(names: &mut Vec<String>, name: &str) {
+    if !names.iter().any(|existing| existing == name) {
+        names.push(name.to_string());
+    }
+}
+
+fn project_named_attrs(item: &AttributeMap, names: Vec<String>) -> AttributeMap {
+    names
+        .into_iter()
+        .filter_map(|name| item.get(&name).cloned().map(|value| (name, value)))
+        .collect()
 }
 
 fn key_to_map(definition: &TableDefinition, key: &Key) -> AttributeMap {
@@ -235,6 +447,13 @@ fn table_not_found(table_name: &str) -> ProtocolError {
     ProtocolError::new(
         ErrorKind::ResourceNotFoundException,
         format!("Cannot do operations on a non-existent table: {table_name}"),
+    )
+}
+
+fn unknown_index(index_name: &str) -> ProtocolError {
+    ProtocolError::new(
+        ErrorKind::ValidationException,
+        format!("Unknown secondary index: {index_name}"),
     )
 }
 

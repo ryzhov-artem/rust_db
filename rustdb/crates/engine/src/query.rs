@@ -20,6 +20,7 @@ where
     storage
         .query(
             &definition.name,
+            validated.read.index_name.as_deref(),
             &validated.partition,
             validated.sort_condition.as_ref(),
             validated.scan_index_forward,

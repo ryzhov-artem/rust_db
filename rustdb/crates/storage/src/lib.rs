@@ -51,12 +51,14 @@ pub trait Storage {
     fn scan(
         &self,
         table_name: &str,
+        index_name: Option<&str>,
         exclusive_start_key: Option<&Key>,
         limit: Option<usize>,
     ) -> StorageResult<ReadPage>;
     fn query(
         &self,
         table_name: &str,
+        index_name: Option<&str>,
         partition: &AttributeValue,
         sort_condition: Option<&SortKeyCondition>,
         scan_index_forward: bool,

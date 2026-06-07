@@ -3,9 +3,10 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AttributeMap, AttributeValue, ErrorKind, ExpressionContext, KeyCondition, KeySchema, KeyType,
-    OperationName, ProtocolError, QueryRequest, ReadOptions, ReadResult, Request, Response,
-    ReturnValues, Select, SortCondition, TableDefinition, TableStatus, UpdateItemRequest,
+    AttributeMap, AttributeValue, ErrorKind, ExpressionContext, IndexKind, IndexProjection,
+    KeyCondition, KeySchema, KeyType, OperationName, ProtocolError, QueryRequest, ReadOptions,
+    ReadResult, Request, Response, ReturnValues, SecondaryIndexDefinition, Select, SortCondition,
+    TableDefinition, TableStatus, UpdateItemRequest,
 };
 
 pub fn decode_request(operation: &OperationName, body: &str) -> Result<Request, ProtocolError> {
@@ -134,35 +135,14 @@ struct CreateTableRequestDto {
     table_name: String,
     key_schema: Vec<KeySchemaElementDto>,
     attribute_definitions: Vec<AttributeDefinitionDto>,
+    global_secondary_indexes: Option<Vec<SecondaryIndexRequestDto>>,
+    local_secondary_indexes: Option<Vec<SecondaryIndexRequestDto>>,
 }
 
 impl TryFrom<CreateTableRequestDto> for Request {
     type Error = ProtocolError;
 
     fn try_from(value: CreateTableRequestDto) -> Result<Self, Self::Error> {
-        let mut partition_key = None;
-        let mut sort_key = None;
-
-        for element in value.key_schema {
-            match element.key_type.as_str() {
-                "HASH" => partition_key = Some(element.attribute_name),
-                "RANGE" => sort_key = Some(element.attribute_name),
-                other => {
-                    return Err(ProtocolError::new(
-                        ErrorKind::ValidationException,
-                        format!("Invalid KeyType: {other}"),
-                    ));
-                }
-            }
-        }
-
-        let partition_key = partition_key.ok_or_else(|| {
-            ProtocolError::new(
-                ErrorKind::ValidationException,
-                "CreateTable requires a HASH key",
-            )
-        })?;
-
         let attr_types = value
             .attribute_definitions
             .into_iter()
@@ -174,32 +154,20 @@ impl TryFrom<CreateTableRequestDto> for Request {
             })
             .collect::<Result<BTreeMap<_, _>, ProtocolError>>()?;
 
-        let partition_key_type = attr_types.get(&partition_key).cloned().ok_or_else(|| {
-            ProtocolError::new(
-                ErrorKind::ValidationException,
-                format!("Missing AttributeDefinition for key: {partition_key}"),
-            )
-        })?;
+        let key_schema = parse_key_schema(value.key_schema, &attr_types)?;
+        let mut definition = TableDefinition::active(value.table_name, key_schema);
+        definition.global_secondary_indexes = parse_secondary_indexes(
+            value.global_secondary_indexes.unwrap_or_default(),
+            IndexKind::Global,
+            &attr_types,
+        )?;
+        definition.local_secondary_indexes = parse_secondary_indexes(
+            value.local_secondary_indexes.unwrap_or_default(),
+            IndexKind::Local,
+            &attr_types,
+        )?;
 
-        let sort_key_type = match &sort_key {
-            Some(name) => Some(attr_types.get(name).cloned().ok_or_else(|| {
-                ProtocolError::new(
-                    ErrorKind::ValidationException,
-                    format!("Missing AttributeDefinition for key: {name}"),
-                )
-            })?),
-            None => None,
-        };
-
-        Ok(Request::CreateTable(TableDefinition::active(
-            value.table_name,
-            KeySchema {
-                partition_key,
-                partition_key_type,
-                sort_key,
-                sort_key_type,
-            },
-        )))
+        Ok(Request::CreateTable(definition))
     }
 }
 
@@ -219,6 +187,21 @@ struct AttributeDefinitionDto {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+struct SecondaryIndexRequestDto {
+    index_name: String,
+    key_schema: Vec<KeySchemaElementDto>,
+    projection: Option<ProjectionDto>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ProjectionDto {
+    projection_type: Option<String>,
+    non_key_attributes: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
 struct TableNameRequestDto {
     table_name: String,
 }
@@ -226,6 +209,7 @@ struct TableNameRequestDto {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct ReadOptionsDto {
+    index_name: Option<String>,
     limit: Option<usize>,
     exclusive_start_key: Option<AttributeMap>,
     consistent_read: Option<bool>,
@@ -277,6 +261,7 @@ impl ReadOptionsDto {
         }
 
         Ok(ReadOptions {
+            index_name: self.index_name,
             limit: self.limit,
             exclusive_start_key: self.exclusive_start_key,
             consistent_read: self.consistent_read.unwrap_or(false),
@@ -429,6 +414,10 @@ struct TableDescriptionDto<'a> {
     table_status: &'static str,
     key_schema: Vec<KeySchemaElementOutDto<'a>>,
     attribute_definitions: Vec<AttributeDefinitionOutDto<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    global_secondary_indexes: Vec<SecondaryIndexDescriptionDto<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    local_secondary_indexes: Vec<SecondaryIndexDescriptionDto<'a>>,
 }
 
 impl<'a> From<&'a TableDefinition> for TableDescriptionDto<'a> {
@@ -454,12 +443,34 @@ impl<'a> From<&'a TableDefinition> for TableDescriptionDto<'a> {
                 });
             }
         }
+        for index in value.secondary_indexes() {
+            push_key_definition(
+                &mut attribute_definitions,
+                &index.key_schema.partition_key,
+                &index.key_schema.partition_key_type,
+            );
+            if let (Some(sort_key), Some(sort_type)) =
+                (&index.key_schema.sort_key, &index.key_schema.sort_key_type)
+            {
+                push_key_definition(&mut attribute_definitions, sort_key, sort_type);
+            }
+        }
 
         Self {
             table_name: &value.name,
             table_status: table_status_name(&value.status),
             key_schema,
             attribute_definitions,
+            global_secondary_indexes: value
+                .global_secondary_indexes
+                .iter()
+                .map(SecondaryIndexDescriptionDto::from)
+                .collect(),
+            local_secondary_indexes: value
+                .local_secondary_indexes
+                .iter()
+                .map(SecondaryIndexDescriptionDto::from)
+                .collect(),
         }
     }
 }
@@ -476,6 +487,172 @@ struct KeySchemaElementOutDto<'a> {
 struct AttributeDefinitionOutDto<'a> {
     attribute_name: &'a str,
     attribute_type: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct SecondaryIndexDescriptionDto<'a> {
+    index_name: &'a str,
+    key_schema: Vec<KeySchemaElementOutDto<'a>>,
+    projection: ProjectionOutDto<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    index_status: Option<&'static str>,
+}
+
+impl<'a> From<&'a SecondaryIndexDefinition> for SecondaryIndexDescriptionDto<'a> {
+    fn from(value: &'a SecondaryIndexDefinition) -> Self {
+        let mut key_schema = vec![KeySchemaElementOutDto {
+            attribute_name: &value.key_schema.partition_key,
+            key_type: "HASH",
+        }];
+        if let Some(sort_key) = &value.key_schema.sort_key {
+            key_schema.push(KeySchemaElementOutDto {
+                attribute_name: sort_key,
+                key_type: "RANGE",
+            });
+        }
+
+        Self {
+            index_name: &value.name,
+            key_schema,
+            projection: ProjectionOutDto::from(&value.projection),
+            index_status: matches!(value.kind, IndexKind::Global).then_some("ACTIVE"),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct ProjectionOutDto<'a> {
+    projection_type: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    non_key_attributes: Option<&'a [String]>,
+}
+
+impl<'a> From<&'a IndexProjection> for ProjectionOutDto<'a> {
+    fn from(value: &'a IndexProjection) -> Self {
+        match value {
+            IndexProjection::All => Self {
+                projection_type: "ALL",
+                non_key_attributes: None,
+            },
+            IndexProjection::KeysOnly => Self {
+                projection_type: "KEYS_ONLY",
+                non_key_attributes: None,
+            },
+            IndexProjection::Include(attrs) => Self {
+                projection_type: "INCLUDE",
+                non_key_attributes: Some(attrs),
+            },
+        }
+    }
+}
+
+fn push_key_definition<'a>(
+    definitions: &mut Vec<AttributeDefinitionOutDto<'a>>,
+    name: &'a str,
+    key_type: &'a KeyType,
+) {
+    if definitions
+        .iter()
+        .any(|definition| definition.attribute_name == name)
+    {
+        return;
+    }
+    definitions.push(AttributeDefinitionOutDto {
+        attribute_name: name,
+        attribute_type: key_type_name(key_type),
+    });
+}
+
+fn parse_key_schema(
+    elements: Vec<KeySchemaElementDto>,
+    attr_types: &BTreeMap<String, KeyType>,
+) -> Result<KeySchema, ProtocolError> {
+    let mut partition_key = None;
+    let mut sort_key = None;
+
+    for element in elements {
+        match element.key_type.as_str() {
+            "HASH" => partition_key = Some(element.attribute_name),
+            "RANGE" => sort_key = Some(element.attribute_name),
+            other => {
+                return Err(ProtocolError::new(
+                    ErrorKind::ValidationException,
+                    format!("Invalid KeyType: {other}"),
+                ));
+            }
+        }
+    }
+
+    let partition_key = partition_key.ok_or_else(|| {
+        ProtocolError::new(
+            ErrorKind::ValidationException,
+            "KeySchema requires a HASH key",
+        )
+    })?;
+    let partition_key_type = lookup_key_type(&partition_key, attr_types)?;
+    let sort_key_type = sort_key
+        .as_ref()
+        .map(|name| lookup_key_type(name, attr_types))
+        .transpose()?;
+
+    Ok(KeySchema {
+        partition_key,
+        partition_key_type,
+        sort_key,
+        sort_key_type,
+    })
+}
+
+fn lookup_key_type(
+    name: &str,
+    attr_types: &BTreeMap<String, KeyType>,
+) -> Result<KeyType, ProtocolError> {
+    attr_types.get(name).cloned().ok_or_else(|| {
+        ProtocolError::new(
+            ErrorKind::ValidationException,
+            format!("Missing AttributeDefinition for key: {name}"),
+        )
+    })
+}
+
+fn parse_secondary_indexes(
+    indexes: Vec<SecondaryIndexRequestDto>,
+    kind: IndexKind,
+    attr_types: &BTreeMap<String, KeyType>,
+) -> Result<Vec<SecondaryIndexDefinition>, ProtocolError> {
+    indexes
+        .into_iter()
+        .map(|index| {
+            Ok(SecondaryIndexDefinition {
+                name: index.index_name,
+                kind: kind.clone(),
+                key_schema: parse_key_schema(index.key_schema, attr_types)?,
+                projection: parse_index_projection(index.projection)?,
+            })
+        })
+        .collect()
+}
+
+fn parse_index_projection(
+    projection: Option<ProjectionDto>,
+) -> Result<IndexProjection, ProtocolError> {
+    let projection = projection.unwrap_or(ProjectionDto {
+        projection_type: None,
+        non_key_attributes: None,
+    });
+    match projection.projection_type.as_deref().unwrap_or("ALL") {
+        "ALL" => Ok(IndexProjection::All),
+        "KEYS_ONLY" => Ok(IndexProjection::KeysOnly),
+        "INCLUDE" => Ok(IndexProjection::Include(
+            projection.non_key_attributes.unwrap_or_default(),
+        )),
+        other => Err(ProtocolError::new(
+            ErrorKind::ValidationException,
+            format!("Unsupported ProjectionType: {other}"),
+        )),
+    }
 }
 
 fn parse_key_type(value: &str) -> Result<KeyType, ProtocolError> {
@@ -779,6 +956,66 @@ mod tests {
     }
 
     #[test]
+    fn decodes_secondary_indexes_on_create_table() {
+        let body = json!({
+            "TableName": "Users",
+            "KeySchema": [
+                {"AttributeName": "pk", "KeyType": "HASH"},
+                {"AttributeName": "sk", "KeyType": "RANGE"}
+            ],
+            "AttributeDefinitions": [
+                {"AttributeName": "pk", "AttributeType": "S"},
+                {"AttributeName": "sk", "AttributeType": "S"},
+                {"AttributeName": "email", "AttributeType": "S"},
+                {"AttributeName": "created", "AttributeType": "N"},
+                {"AttributeName": "status", "AttributeType": "S"}
+            ],
+            "GlobalSecondaryIndexes": [{
+                "IndexName": "GsiEmailCreated",
+                "KeySchema": [
+                    {"AttributeName": "email", "KeyType": "HASH"},
+                    {"AttributeName": "created", "KeyType": "RANGE"}
+                ],
+                "Projection": {
+                    "ProjectionType": "INCLUDE",
+                    "NonKeyAttributes": ["name"]
+                }
+            }],
+            "LocalSecondaryIndexes": [{
+                "IndexName": "LsiStatus",
+                "KeySchema": [
+                    {"AttributeName": "pk", "KeyType": "HASH"},
+                    {"AttributeName": "status", "KeyType": "RANGE"}
+                ],
+                "Projection": {"ProjectionType": "ALL"}
+            }]
+        })
+        .to_string();
+
+        let Request::CreateTable(table) =
+            decode_request(&OperationName::CreateTable, &body).unwrap()
+        else {
+            panic!("expected CreateTable");
+        };
+
+        assert_eq!(table.global_secondary_indexes.len(), 1);
+        assert_eq!(table.global_secondary_indexes[0].name, "GsiEmailCreated");
+        assert_eq!(
+            table.global_secondary_indexes[0]
+                .key_schema
+                .sort_key
+                .as_deref(),
+            Some("created")
+        );
+        assert_eq!(
+            table.global_secondary_indexes[0].projection,
+            IndexProjection::Include(vec!["name".to_string()])
+        );
+        assert_eq!(table.local_secondary_indexes.len(), 1);
+        assert_eq!(table.local_secondary_indexes[0].name, "LsiStatus");
+    }
+
+    #[test]
     fn decodes_item_requests_with_attribute_maps() {
         let body = json!({
             "TableName": "Users",
@@ -1022,6 +1259,7 @@ mod tests {
             &OperationName::Scan,
             &json!({
                 "TableName": "Users",
+                "IndexName": "GsiEmailCreated",
                 "Limit": 2,
                 "ConsistentRead": true,
                 "ExclusiveStartKey": {
@@ -1044,6 +1282,7 @@ mod tests {
             panic!("expected Scan");
         };
         assert_eq!(table_name, "Users");
+        assert_eq!(options.index_name.as_deref(), Some("GsiEmailCreated"));
         assert_eq!(options.limit, Some(2));
         assert!(options.consistent_read);
         assert_eq!(
@@ -1073,6 +1312,7 @@ mod tests {
                     ":pk": {"S": "user#1"}
                 },
                 "Select": "COUNT",
+                "IndexName": "GsiByName",
                 "ProjectionExpression": "#name"
             })
             .to_string(),
@@ -1082,6 +1322,7 @@ mod tests {
         let Request::Query(query) = decoded else {
             panic!("expected Query");
         };
+        assert_eq!(query.options.index_name.as_deref(), Some("GsiByName"));
         assert_eq!(query.options.select, Select::Count);
         assert_eq!(query.options.projection, Some(vec!["name".to_string()]));
     }
@@ -1164,15 +1405,37 @@ mod tests {
 
     #[test]
     fn encodes_table_description_response() {
-        let table = TableDefinition::active(
+        let mut table = TableDefinition::active(
             "Users",
             KeySchema {
                 partition_key: "pk".to_string(),
                 partition_key_type: KeyType::S,
-                sort_key: None,
-                sort_key_type: None,
+                sort_key: Some("sk".to_string()),
+                sort_key_type: Some(KeyType::S),
             },
         );
+        table.global_secondary_indexes = vec![SecondaryIndexDefinition {
+            name: "GsiEmailCreated".to_string(),
+            kind: IndexKind::Global,
+            key_schema: KeySchema {
+                partition_key: "email".to_string(),
+                partition_key_type: KeyType::S,
+                sort_key: Some("created".to_string()),
+                sort_key_type: Some(KeyType::N),
+            },
+            projection: IndexProjection::Include(vec!["name".to_string()]),
+        }];
+        table.local_secondary_indexes = vec![SecondaryIndexDefinition {
+            name: "LsiStatus".to_string(),
+            kind: IndexKind::Local,
+            key_schema: KeySchema {
+                partition_key: "pk".to_string(),
+                partition_key_type: KeyType::S,
+                sort_key: Some("status".to_string()),
+                sort_key_type: Some(KeyType::S),
+            },
+            projection: IndexProjection::All,
+        }];
         let encoded = encode_response(
             &OperationName::CreateTable,
             &Response::TableDescription(table),
@@ -1182,7 +1445,25 @@ mod tests {
         assert_eq!(encoded["Table"]["TableStatus"], "ACTIVE");
         assert_eq!(
             encoded["Table"]["KeySchema"],
-            json!([{ "AttributeName": "pk", "KeyType": "HASH" }])
+            json!([
+                { "AttributeName": "pk", "KeyType": "HASH" },
+                { "AttributeName": "sk", "KeyType": "RANGE" }
+            ])
+        );
+        assert_eq!(
+            encoded["Table"]["GlobalSecondaryIndexes"][0]["IndexName"],
+            "GsiEmailCreated"
+        );
+        assert_eq!(
+            encoded["Table"]["GlobalSecondaryIndexes"][0]["Projection"],
+            json!({
+                "ProjectionType": "INCLUDE",
+                "NonKeyAttributes": ["name"]
+            })
+        );
+        assert_eq!(
+            encoded["Table"]["LocalSecondaryIndexes"][0]["IndexName"],
+            "LsiStatus"
         );
     }
 

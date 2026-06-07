@@ -20,6 +20,7 @@ where
     storage
         .scan(
             &table_name,
+            options.index_name.as_deref(),
             options.exclusive_start_key.as_ref(),
             options.limit,
         )

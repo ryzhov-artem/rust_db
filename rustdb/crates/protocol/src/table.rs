@@ -14,6 +14,27 @@ pub struct KeySchema {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndexKind {
+    Global,
+    Local,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndexProjection {
+    All,
+    KeysOnly,
+    Include(Vec<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecondaryIndexDefinition {
+    pub name: String,
+    pub kind: IndexKind,
+    pub key_schema: KeySchema,
+    pub projection: IndexProjection,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TableStatus {
     Creating,
     Active,
@@ -24,6 +45,8 @@ pub enum TableStatus {
 pub struct TableDefinition {
     pub name: String,
     pub key_schema: KeySchema,
+    pub global_secondary_indexes: Vec<SecondaryIndexDefinition>,
+    pub local_secondary_indexes: Vec<SecondaryIndexDefinition>,
     pub status: TableStatus,
 }
 
@@ -32,7 +55,22 @@ impl TableDefinition {
         Self {
             name: name.into(),
             key_schema,
+            global_secondary_indexes: Vec::new(),
+            local_secondary_indexes: Vec::new(),
             status: TableStatus::Active,
         }
+    }
+
+    pub fn secondary_index(&self, index_name: &str) -> Option<&SecondaryIndexDefinition> {
+        self.global_secondary_indexes
+            .iter()
+            .chain(self.local_secondary_indexes.iter())
+            .find(|index| index.name == index_name)
+    }
+
+    pub fn secondary_indexes(&self) -> impl Iterator<Item = &SecondaryIndexDefinition> {
+        self.global_secondary_indexes
+            .iter()
+            .chain(self.local_secondary_indexes.iter())
     }
 }

@@ -17,6 +17,7 @@ pub(crate) struct ValidatedQuery {
 }
 
 pub(crate) struct ValidatedReadOptions {
+    pub index_name: Option<String>,
     pub limit: Option<usize>,
     pub exclusive_start_key: Option<Key>,
     pub select: Select,
@@ -39,6 +40,32 @@ pub(crate) fn validate_table_definition(definition: &TableDefinition) -> Result<
     } else if definition.key_schema.sort_key_type.is_some() {
         return validation_error("Sort key type cannot exist without a RANGE key");
     }
+    let mut index_names = BTreeSet::new();
+    for index in definition.secondary_indexes() {
+        if index.name.trim().is_empty() {
+            return validation_error("IndexName must not be empty");
+        }
+        if !index_names.insert(index.name.clone()) {
+            return validation_error(format!("Duplicate secondary index name: {}", index.name));
+        }
+        validate_attribute_name("index partition key", &index.key_schema.partition_key)?;
+        if let Some(sort_key) = &index.key_schema.sort_key {
+            validate_attribute_name("index sort key", sort_key)?;
+            if sort_key == &index.key_schema.partition_key {
+                return validation_error("Index HASH and RANGE key attributes must be different");
+            }
+            if index.key_schema.sort_key_type.is_none() {
+                return validation_error("Index RANGE key requires an AttributeDefinition");
+            }
+        } else if index.key_schema.sort_key_type.is_some() {
+            return validation_error("Index sort key type cannot exist without a RANGE key");
+        }
+        if matches!(index.kind, rustdb_protocol::IndexKind::Local)
+            && index.key_schema.partition_key != definition.key_schema.partition_key
+        {
+            return validation_error("LocalSecondaryIndex HASH key must match the table HASH key");
+        }
+    }
     Ok(())
 }
 
@@ -50,6 +77,7 @@ pub(crate) fn validate_put_item(
     if estimated_item_size(&item) > MAX_ITEM_SIZE_BYTES {
         return validation_error("Item size exceeds the 400 KB DynamoDB limit");
     }
+    validate_secondary_index_item_keys(definition, &item)?;
     let key = extract_key_from_attrs(&definition.key_schema, &item, false)?;
     Ok((key, item))
 }
@@ -65,21 +93,23 @@ pub(crate) fn validate_query(
     definition: &TableDefinition,
     query: QueryRequest,
 ) -> Result<ValidatedQuery, ProtocolError> {
-    if query.key_condition.partition_key != definition.key_schema.partition_key {
+    let read = validate_read_options(definition, query.options)?;
+    let key_schema = key_schema_for_read(definition, read.index_name.as_deref())?;
+    if query.key_condition.partition_key != key_schema.partition_key {
         return validation_error(format!(
             "Query condition missed key schema element: {}",
-            definition.key_schema.partition_key
+            key_schema.partition_key
         ));
     }
     validate_key_value(
-        &definition.key_schema.partition_key,
+        &key_schema.partition_key,
         &query.key_condition.partition_value,
-        &definition.key_schema.partition_key_type,
+        &key_schema.partition_key_type,
     )?;
 
     let sort_condition = match (
-        &definition.key_schema.sort_key,
-        &definition.key_schema.sort_key_type,
+        &key_schema.sort_key,
+        &key_schema.sort_key_type,
         query.key_condition.sort_key,
         query.key_condition.sort_condition,
     ) {
@@ -106,7 +136,7 @@ pub(crate) fn validate_query(
         partition: query.key_condition.partition_value,
         sort_condition,
         scan_index_forward: query.scan_index_forward,
-        read: validate_read_options(definition, query.options)?,
+        read,
     })
 }
 
@@ -116,6 +146,10 @@ pub(crate) fn validate_read_options(
 ) -> Result<ValidatedReadOptions, ProtocolError> {
     if options.limit == Some(0) {
         return validation_error("Limit must be greater than 0");
+    }
+
+    if let Some(index_name) = &options.index_name {
+        key_schema_for_read(definition, Some(index_name))?;
     }
 
     let exclusive_start_key = options
@@ -139,11 +173,60 @@ pub(crate) fn validate_read_options(
     let _consistent_read_accepted = options.consistent_read;
 
     Ok(ValidatedReadOptions {
+        index_name: options.index_name,
         limit: options.limit,
         exclusive_start_key,
         select: options.select,
         projection: options.projection,
     })
+}
+
+fn key_schema_for_read<'a>(
+    definition: &'a TableDefinition,
+    index_name: Option<&str>,
+) -> Result<&'a KeySchema, ProtocolError> {
+    let Some(index_name) = index_name else {
+        return Ok(&definition.key_schema);
+    };
+    definition
+        .secondary_index(index_name)
+        .map(|index| &index.key_schema)
+        .ok_or_else(|| {
+            ProtocolError::new(
+                ErrorKind::ValidationException,
+                format!("Unknown secondary index: {index_name}"),
+            )
+        })
+}
+
+fn validate_secondary_index_item_keys(
+    definition: &TableDefinition,
+    item: &AttributeMap,
+) -> Result<(), ProtocolError> {
+    for index in definition.secondary_indexes() {
+        validate_optional_index_key(
+            &index.key_schema.partition_key,
+            &index.key_schema.partition_key_type,
+            item,
+        )?;
+        if let (Some(sort_key), Some(sort_type)) =
+            (&index.key_schema.sort_key, &index.key_schema.sort_key_type)
+        {
+            validate_optional_index_key(sort_key, sort_type, item)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_optional_index_key(
+    name: &str,
+    key_type: &KeyType,
+    item: &AttributeMap,
+) -> Result<(), ProtocolError> {
+    if let Some(value) = item.get(name) {
+        validate_key_value(name, value, key_type)?;
+    }
+    Ok(())
 }
 
 fn validate_sort_condition(

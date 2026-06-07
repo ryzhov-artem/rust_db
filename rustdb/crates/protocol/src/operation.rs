@@ -153,6 +153,7 @@ pub enum SortCondition {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadOptions {
+    pub index_name: Option<String>,
     pub limit: Option<usize>,
     pub exclusive_start_key: Option<AttributeMap>,
     pub consistent_read: bool,
@@ -163,6 +164,7 @@ pub struct ReadOptions {
 impl Default for ReadOptions {
     fn default() -> Self {
         Self {
+            index_name: None,
             limit: None,
             exclusive_start_key: None,
             consistent_read: false,

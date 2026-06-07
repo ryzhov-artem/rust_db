@@ -7,7 +7,8 @@
   "scripts": {
     "test": "npm run test:rustdb",
     "test:rustdb": "node scripts/smoke-rustdb.cjs",
-    "test:expressions": "node scripts/smoke-expressions.cjs"
+    "test:expressions": "node scripts/smoke-expressions.cjs",
+    "test:indexes": "node scripts/smoke-indexes.cjs"
   },
   "dependencies": {
     "@aws-sdk/client-dynamodb": "^3.0.0",

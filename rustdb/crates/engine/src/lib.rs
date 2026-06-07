@@ -96,9 +96,10 @@ mod tests {
     use std::collections::BTreeMap;
 
     use rustdb_protocol::{
-        AttributeMap, AttributeValue, ErrorKind, ExpressionContext, KeyCondition, KeySchema,
-        KeyType, QueryRequest, ReadOptions, Request, Response, ReturnValues, Select, SortCondition,
-        TableDefinition, UpdateItemRequest,
+        AttributeMap, AttributeValue, ErrorKind, ExpressionContext, IndexKind, IndexProjection,
+        KeyCondition, KeySchema, KeyType, QueryRequest, ReadOptions, Request, Response,
+        ReturnValues, SecondaryIndexDefinition, Select, SortCondition, TableDefinition,
+        UpdateItemRequest,
     };
     use rustdb_storage_memory::MemoryStorage;
 
@@ -598,6 +599,153 @@ mod tests {
         assert_eq!(second_page.last_evaluated_key, None);
     }
 
+    #[test]
+    fn secondary_indexes_track_put_update_delete_and_lsi_queries() {
+        let mut engine = test_engine();
+        engine.execute(Request::CreateTable(user_table_with_secondary_indexes()));
+
+        engine.execute(put_request(
+            "Users",
+            item([
+                ("pk", AttributeValue::S("user#1".to_string())),
+                ("sk", AttributeValue::S("profile".to_string())),
+                ("email", AttributeValue::S("ada@example.com".to_string())),
+                ("created", AttributeValue::N("1".to_string())),
+                ("status", AttributeValue::S("active".to_string())),
+                ("name", AttributeValue::S("Ada".to_string())),
+                ("hidden", AttributeValue::S("secret".to_string())),
+            ]),
+        ));
+        engine.execute(put_request(
+            "Users",
+            item([
+                ("pk", AttributeValue::S("user#2".to_string())),
+                ("sk", AttributeValue::S("profile".to_string())),
+                ("email", AttributeValue::S("ada@example.com".to_string())),
+                ("created", AttributeValue::N("2".to_string())),
+                ("status", AttributeValue::S("active".to_string())),
+                ("name", AttributeValue::S("Ada Clone".to_string())),
+            ]),
+        ));
+
+        let Response::Read(gsi_page) = engine.execute(Request::Query(QueryRequest {
+            table_name: "Users".to_string(),
+            key_condition: KeyCondition {
+                partition_key: "email".to_string(),
+                partition_value: AttributeValue::S("ada@example.com".to_string()),
+                sort_key: Some("created".to_string()),
+                sort_condition: Some(SortCondition::Between {
+                    lower: AttributeValue::N("0".to_string()),
+                    upper: AttributeValue::N("9".to_string()),
+                }),
+            },
+            scan_index_forward: true,
+            options: ReadOptions {
+                index_name: Some("GsiEmailCreated".to_string()),
+                ..ReadOptions::default()
+            },
+        })) else {
+            panic!("expected GSI query page");
+        };
+        assert_eq!(gsi_page.count, 2);
+        assert_eq!(
+            gsi_page.items[0]["pk"],
+            AttributeValue::S("user#1".to_string())
+        );
+        assert_eq!(
+            gsi_page.items[0]["name"],
+            AttributeValue::S("Ada".to_string())
+        );
+        assert!(!gsi_page.items[0].contains_key("status"));
+        assert!(!gsi_page.items[0].contains_key("hidden"));
+
+        let mut expression = ExpressionContext::default();
+        expression.values.insert(
+            ":email".to_string(),
+            AttributeValue::S("ada+new@example.com".to_string()),
+        );
+        assert_eq!(
+            engine.execute(Request::UpdateItem(UpdateItemRequest {
+                table_name: "Users".to_string(),
+                key: item([
+                    ("pk", AttributeValue::S("user#1".to_string())),
+                    ("sk", AttributeValue::S("profile".to_string())),
+                ]),
+                update_expression: "SET email = :email".to_string(),
+                condition: None,
+                expression,
+                return_values: ReturnValues::None,
+            })),
+            Response::Empty
+        );
+
+        let old_email = query_index_partition(
+            &mut engine,
+            "GsiEmailCreated",
+            "email",
+            AttributeValue::S("ada@example.com".to_string()),
+        );
+        assert_eq!(old_email.items.len(), 1);
+        assert_eq!(
+            old_email.items[0]["pk"],
+            AttributeValue::S("user#2".to_string())
+        );
+
+        let new_email = query_index_partition(
+            &mut engine,
+            "GsiEmailCreated",
+            "email",
+            AttributeValue::S("ada+new@example.com".to_string()),
+        );
+        assert_eq!(new_email.items.len(), 1);
+        assert_eq!(
+            new_email.items[0]["pk"],
+            AttributeValue::S("user#1".to_string())
+        );
+
+        assert_eq!(
+            engine.execute(delete_request(
+                "Users",
+                item([
+                    ("pk", AttributeValue::S("user#2".to_string())),
+                    ("sk", AttributeValue::S("profile".to_string())),
+                ])
+            )),
+            Response::Empty
+        );
+        let old_email = query_index_partition(
+            &mut engine,
+            "GsiEmailCreated",
+            "email",
+            AttributeValue::S("ada@example.com".to_string()),
+        );
+        assert_eq!(old_email.items.len(), 0);
+
+        let Response::Read(lsi_page) = engine.execute(Request::Query(QueryRequest {
+            table_name: "Users".to_string(),
+            key_condition: KeyCondition {
+                partition_key: "pk".to_string(),
+                partition_value: AttributeValue::S("user#1".to_string()),
+                sort_key: Some("status".to_string()),
+                sort_condition: Some(SortCondition::Equal(AttributeValue::S(
+                    "active".to_string(),
+                ))),
+            },
+            scan_index_forward: true,
+            options: ReadOptions {
+                index_name: Some("LsiStatus".to_string()),
+                ..ReadOptions::default()
+            },
+        })) else {
+            panic!("expected LSI query page");
+        };
+        assert_eq!(lsi_page.items.len(), 1);
+        assert_eq!(
+            lsi_page.items[0]["pk"],
+            AttributeValue::S("user#1".to_string())
+        );
+    }
+
     fn test_engine() -> Engine<MemoryStorage> {
         Engine::new(MemoryStorage::new())
     }
@@ -638,6 +786,41 @@ mod tests {
         )
     }
 
+    fn user_table_with_secondary_indexes() -> TableDefinition {
+        let mut table = TableDefinition::active(
+            "Users",
+            KeySchema {
+                partition_key: "pk".to_string(),
+                partition_key_type: KeyType::S,
+                sort_key: Some("sk".to_string()),
+                sort_key_type: Some(KeyType::S),
+            },
+        );
+        table.global_secondary_indexes = vec![SecondaryIndexDefinition {
+            name: "GsiEmailCreated".to_string(),
+            kind: IndexKind::Global,
+            key_schema: KeySchema {
+                partition_key: "email".to_string(),
+                partition_key_type: KeyType::S,
+                sort_key: Some("created".to_string()),
+                sort_key_type: Some(KeyType::N),
+            },
+            projection: IndexProjection::Include(vec!["name".to_string()]),
+        }];
+        table.local_secondary_indexes = vec![SecondaryIndexDefinition {
+            name: "LsiStatus".to_string(),
+            kind: IndexKind::Local,
+            key_schema: KeySchema {
+                partition_key: "pk".to_string(),
+                partition_key_type: KeyType::S,
+                sort_key: Some("status".to_string()),
+                sort_key_type: Some(KeyType::S),
+            },
+            projection: IndexProjection::All,
+        }];
+        table
+    }
+
     fn item(values: impl IntoIterator<Item = (&'static str, AttributeValue)>) -> AttributeMap {
         values
             .into_iter()
@@ -663,6 +846,31 @@ mod tests {
             expression: ExpressionContext::default(),
             return_values: ReturnValues::None,
         }
+    }
+
+    fn query_index_partition(
+        engine: &mut Engine<MemoryStorage>,
+        index_name: &str,
+        partition_key: &str,
+        partition_value: AttributeValue,
+    ) -> rustdb_protocol::ReadResult {
+        let Response::Read(page) = engine.execute(Request::Query(QueryRequest {
+            table_name: "Users".to_string(),
+            key_condition: KeyCondition {
+                partition_key: partition_key.to_string(),
+                partition_value,
+                sort_key: None,
+                sort_condition: None,
+            },
+            scan_index_forward: true,
+            options: ReadOptions {
+                index_name: Some(index_name.to_string()),
+                ..ReadOptions::default()
+            },
+        })) else {
+            panic!("expected index query page");
+        };
+        page
     }
 
     fn read_items(items: Vec<AttributeMap>) -> Response {

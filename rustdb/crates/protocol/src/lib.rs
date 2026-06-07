@@ -12,4 +12,7 @@ pub use operation::{
     ExpressionContext, KeyCondition, OperationName, QueryRequest, ReadOptions, ReadResult, Request,
     Response, ReturnValues, Select, SortCondition, Target, UpdateItemRequest,
 };
-pub use table::{KeySchema, KeyType, TableDefinition, TableStatus};
+pub use table::{
+    IndexKind, IndexProjection, KeySchema, KeyType, SecondaryIndexDefinition, TableDefinition,
+    TableStatus,
+};
