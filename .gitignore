@@ -1,0 +1,26 @@
+# Rust build output
+target/
+rustdb/target/
+
+# Node dependencies and caches
+node_modules/
+node_projects/.npm-cache/
+node_projects/aws-sdk-smoke/node_modules/
+npm-debug.log*
+
+# Downloaded comparison baselines
+test/dynamodb-local/
+test/dynoxide/
+test/dynoxide-bin/
+test/*.tar.gz
+test/*.tar.gz.sha256
+
+# Local database/test artifacts
+*.db
+*.db-journal
+*.sqlite
+*.sqlite3
+
+# OS/editor noise
+.DS_Store
+*.swp

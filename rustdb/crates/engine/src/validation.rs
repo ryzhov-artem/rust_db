@@ -1,0 +1,351 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use rustdb_protocol::{
+    AttributeMap, AttributeValue, ErrorKind, Key, KeySchema, KeyType, ProtocolError, QueryRequest,
+    ReadOptions, Select, SortCondition, TableDefinition,
+};
+use rustdb_storage::SortKeyCondition;
+
+const MAX_ITEM_SIZE_BYTES: usize = 400 * 1024;
+const MAX_NUMBER_DIGITS: usize = 38;
+
+pub(crate) struct ValidatedQuery {
+    pub partition: AttributeValue,
+    pub sort_condition: Option<SortKeyCondition>,
+    pub scan_index_forward: bool,
+    pub read: ValidatedReadOptions,
+}
+
+pub(crate) struct ValidatedReadOptions {
+    pub limit: Option<usize>,
+    pub exclusive_start_key: Option<Key>,
+    pub select: Select,
+    pub projection: Option<Vec<String>>,
+}
+
+pub(crate) fn validate_table_definition(definition: &TableDefinition) -> Result<(), ProtocolError> {
+    if definition.name.trim().is_empty() {
+        return validation_error("TableName must not be empty");
+    }
+    validate_attribute_name("partition key", &definition.key_schema.partition_key)?;
+    if let Some(sort_key) = &definition.key_schema.sort_key {
+        validate_attribute_name("sort key", sort_key)?;
+        if sort_key == &definition.key_schema.partition_key {
+            return validation_error("HASH and RANGE key attributes must be different");
+        }
+        if definition.key_schema.sort_key_type.is_none() {
+            return validation_error("RANGE key requires an AttributeDefinition");
+        }
+    } else if definition.key_schema.sort_key_type.is_some() {
+        return validation_error("Sort key type cannot exist without a RANGE key");
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_put_item(
+    definition: &TableDefinition,
+    item: AttributeMap,
+) -> Result<(Key, AttributeMap), ProtocolError> {
+    let item = normalize_item(item)?;
+    if estimated_item_size(&item) > MAX_ITEM_SIZE_BYTES {
+        return validation_error("Item size exceeds the 400 KB DynamoDB limit");
+    }
+    let key = extract_key_from_attrs(&definition.key_schema, &item, false)?;
+    Ok((key, item))
+}
+
+pub(crate) fn validate_key_map(
+    definition: &TableDefinition,
+    key: &AttributeMap,
+) -> Result<Key, ProtocolError> {
+    extract_key_from_attrs(&definition.key_schema, key, true)
+}
+
+pub(crate) fn validate_query(
+    definition: &TableDefinition,
+    query: QueryRequest,
+) -> Result<ValidatedQuery, ProtocolError> {
+    if query.key_condition.partition_key != definition.key_schema.partition_key {
+        return validation_error(format!(
+            "Query condition missed key schema element: {}",
+            definition.key_schema.partition_key
+        ));
+    }
+    validate_key_value(
+        &definition.key_schema.partition_key,
+        &query.key_condition.partition_value,
+        &definition.key_schema.partition_key_type,
+    )?;
+
+    let sort_condition = match (
+        &definition.key_schema.sort_key,
+        &definition.key_schema.sort_key_type,
+        query.key_condition.sort_key,
+        query.key_condition.sort_condition,
+    ) {
+        (_, _, None, None) => None,
+        (Some(expected_name), Some(expected_type), Some(actual_name), Some(condition)) => {
+            if actual_name != *expected_name {
+                return validation_error(format!(
+                    "Query condition missed key schema element: {expected_name}"
+                ));
+            }
+            Some(validate_sort_condition(
+                expected_name,
+                expected_type,
+                condition,
+            )?)
+        }
+        (None, _, Some(_), Some(_)) => {
+            return validation_error("Query specifies a sort key condition for a HASH-only table");
+        }
+        _ => return validation_error("Invalid query sort key condition"),
+    };
+
+    Ok(ValidatedQuery {
+        partition: query.key_condition.partition_value,
+        sort_condition,
+        scan_index_forward: query.scan_index_forward,
+        read: validate_read_options(definition, query.options)?,
+    })
+}
+
+pub(crate) fn validate_read_options(
+    definition: &TableDefinition,
+    options: ReadOptions,
+) -> Result<ValidatedReadOptions, ProtocolError> {
+    if options.limit == Some(0) {
+        return validation_error("Limit must be greater than 0");
+    }
+
+    let exclusive_start_key = options
+        .exclusive_start_key
+        .as_ref()
+        .map(|key| validate_key_map(definition, key))
+        .transpose()?;
+
+    if matches!(options.select, Select::SpecificAttributes) && options.projection.is_none() {
+        return validation_error("SPECIFIC_ATTRIBUTES requires ProjectionExpression");
+    }
+
+    if let Some(projection) = &options.projection {
+        for name in projection {
+            if name.trim().is_empty() {
+                return validation_error("ProjectionExpression contains an empty attribute path");
+            }
+        }
+    }
+
+    let _consistent_read_accepted = options.consistent_read;
+
+    Ok(ValidatedReadOptions {
+        limit: options.limit,
+        exclusive_start_key,
+        select: options.select,
+        projection: options.projection,
+    })
+}
+
+fn validate_sort_condition(
+    name: &str,
+    key_type: &KeyType,
+    condition: SortCondition,
+) -> Result<SortKeyCondition, ProtocolError> {
+    match condition {
+        SortCondition::Equal(value) => {
+            validate_key_value(name, &value, key_type)?;
+            Ok(SortKeyCondition::Equal(value))
+        }
+        SortCondition::BeginsWith(value) => {
+            match (key_type, &value) {
+                (KeyType::S, AttributeValue::S(_)) | (KeyType::B, AttributeValue::B(_)) => {}
+                (KeyType::N, _) => {
+                    return validation_error("begins_with is not supported for Number sort keys");
+                }
+                _ => {
+                    return validation_error(format!(
+                        "Sort key attribute {name} has the wrong AttributeValue type"
+                    ));
+                }
+            }
+            validate_key_value(name, &value, key_type)?;
+            Ok(SortKeyCondition::BeginsWith(value))
+        }
+        SortCondition::Between { lower, upper } => {
+            validate_key_value(name, &lower, key_type)?;
+            validate_key_value(name, &upper, key_type)?;
+            Ok(SortKeyCondition::Between { lower, upper })
+        }
+    }
+}
+
+fn extract_key_from_attrs(
+    schema: &KeySchema,
+    attrs: &AttributeMap,
+    reject_extra: bool,
+) -> Result<Key, ProtocolError> {
+    if reject_extra {
+        for name in attrs.keys() {
+            let is_partition = name == &schema.partition_key;
+            let is_sort = schema.sort_key.as_ref().is_some_and(|sort| sort == name);
+            if !is_partition && !is_sort {
+                return validation_error(format!(
+                    "The provided key element does not match the schema: unexpected key attribute {name}"
+                ));
+            }
+        }
+    }
+
+    let partition = attrs.get(&schema.partition_key).ok_or_else(|| {
+        ProtocolError::new(
+            ErrorKind::ValidationException,
+            format!("Missing partition key attribute: {}", schema.partition_key),
+        )
+    })?;
+    validate_key_value(&schema.partition_key, partition, &schema.partition_key_type)?;
+
+    let sort = match (&schema.sort_key, &schema.sort_key_type) {
+        (Some(sort_name), Some(sort_type)) => {
+            let value = attrs.get(sort_name).ok_or_else(|| {
+                ProtocolError::new(
+                    ErrorKind::ValidationException,
+                    format!("Missing sort key attribute: {sort_name}"),
+                )
+            })?;
+            validate_key_value(sort_name, value, sort_type)?;
+            Some(value.clone())
+        }
+        _ => None,
+    };
+
+    Ok(Key::new(partition.clone(), sort))
+}
+
+fn validate_key_value(
+    name: &str,
+    value: &AttributeValue,
+    expected: &KeyType,
+) -> Result<(), ProtocolError> {
+    match (expected, value) {
+        (KeyType::S, AttributeValue::S(value)) => {
+            if value.is_empty() {
+                return validation_error(format!(
+                    "Key attribute {name} must not be an empty string"
+                ));
+            }
+        }
+        (KeyType::N, AttributeValue::N(value)) => validate_number(value)?,
+        (KeyType::B, AttributeValue::B(value)) => {
+            if value.is_empty() {
+                return validation_error(format!("Key attribute {name} must not be empty binary"));
+            }
+        }
+        _ => {
+            return validation_error(format!(
+                "Key attribute {name} has the wrong AttributeValue type"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn normalize_item(item: AttributeMap) -> Result<AttributeMap, ProtocolError> {
+    item.into_iter()
+        .map(|(name, value)| Ok((name, normalize_attribute(value)?)))
+        .collect()
+}
+
+fn normalize_attribute(value: AttributeValue) -> Result<AttributeValue, ProtocolError> {
+    match value {
+        AttributeValue::N(value) => {
+            validate_number(&value)?;
+            Ok(AttributeValue::N(value))
+        }
+        AttributeValue::M(value) => value
+            .into_iter()
+            .map(|(name, value)| Ok((name, normalize_attribute(value)?)))
+            .collect::<Result<BTreeMap<_, _>, ProtocolError>>()
+            .map(AttributeValue::M),
+        AttributeValue::L(value) => value
+            .into_iter()
+            .map(normalize_attribute)
+            .collect::<Result<Vec<_>, ProtocolError>>()
+            .map(AttributeValue::L),
+        AttributeValue::Ss(value) => normalize_set(value).map(AttributeValue::Ss),
+        AttributeValue::Ns(value) => {
+            for number in &value {
+                validate_number(number)?;
+            }
+            normalize_set(value).map(AttributeValue::Ns)
+        }
+        AttributeValue::Bs(value) => normalize_set(value).map(AttributeValue::Bs),
+        value => Ok(value),
+    }
+}
+
+fn normalize_set<T>(value: Vec<T>) -> Result<Vec<T>, ProtocolError>
+where
+    T: Ord,
+{
+    if value.is_empty() {
+        return validation_error("DynamoDB sets must not be empty");
+    }
+    let mut values = value.into_iter().collect::<BTreeSet<_>>();
+    if values.is_empty() {
+        return validation_error("DynamoDB sets must not be empty");
+    }
+    Ok(values.pop_first().into_iter().chain(values).collect())
+}
+
+fn validate_number(value: &str) -> Result<(), ProtocolError> {
+    if value.trim().is_empty() {
+        return validation_error("Number attributes must not be empty");
+    }
+    if value.chars().filter(|ch| ch.is_ascii_digit()).count() > MAX_NUMBER_DIGITS {
+        return validation_error("Number attributes may contain at most 38 digits of precision");
+    }
+    let parsed = value.parse::<f64>().map_err(|_| {
+        ProtocolError::new(
+            ErrorKind::ValidationException,
+            format!("Invalid number attribute: {value}"),
+        )
+    })?;
+    if !parsed.is_finite() {
+        return validation_error(format!("Invalid number attribute: {value}"));
+    }
+    Ok(())
+}
+
+fn estimated_item_size(item: &AttributeMap) -> usize {
+    item.iter()
+        .map(|(name, value)| name.len() + estimated_attr_size(value))
+        .sum()
+}
+
+fn estimated_attr_size(value: &AttributeValue) -> usize {
+    match value {
+        AttributeValue::S(value) | AttributeValue::N(value) => value.len(),
+        AttributeValue::B(value) => value.len(),
+        AttributeValue::Bool(_) | AttributeValue::Null => 1,
+        AttributeValue::M(value) => estimated_item_size(value),
+        AttributeValue::L(value) => value.iter().map(estimated_attr_size).sum(),
+        AttributeValue::Ss(value) | AttributeValue::Ns(value) => {
+            value.iter().map(String::len).sum()
+        }
+        AttributeValue::Bs(value) => value.iter().map(Vec::len).sum(),
+    }
+}
+
+fn validate_attribute_name(kind: &str, name: &str) -> Result<(), ProtocolError> {
+    if name.trim().is_empty() {
+        return validation_error(format!("{kind} attribute name must not be empty"));
+    }
+    Ok(())
+}
+
+fn validation_error<T>(message: impl Into<String>) -> Result<T, ProtocolError> {
+    Err(ProtocolError::new(
+        ErrorKind::ValidationException,
+        message.into(),
+    ))
+}

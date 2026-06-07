@@ -1,0 +1,1203 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    AttributeMap, AttributeValue, ErrorKind, ExpressionContext, KeyCondition, KeySchema, KeyType,
+    OperationName, ProtocolError, QueryRequest, ReadOptions, ReadResult, Request, Response,
+    ReturnValues, Select, SortCondition, TableDefinition, TableStatus, UpdateItemRequest,
+};
+
+pub fn decode_request(operation: &OperationName, body: &str) -> Result<Request, ProtocolError> {
+    match operation {
+        OperationName::CreateTable => {
+            let dto: CreateTableRequestDto = parse_json(body)?;
+            dto.try_into()
+        }
+        OperationName::DescribeTable => {
+            let dto: TableNameRequestDto = parse_json(body)?;
+            Ok(Request::DescribeTable {
+                table_name: dto.table_name,
+            })
+        }
+        OperationName::ListTables => {
+            let _: serde_json::Value = parse_json(body)?;
+            Ok(Request::ListTables)
+        }
+        OperationName::DeleteTable => {
+            let dto: TableNameRequestDto = parse_json(body)?;
+            Ok(Request::DeleteTable {
+                table_name: dto.table_name,
+            })
+        }
+        OperationName::PutItem => {
+            let dto: PutItemRequestDto = parse_json(body)?;
+            let expression = dto.expression_context();
+            let return_values = parse_return_values(dto.return_values.as_deref())?;
+            Ok(Request::PutItem {
+                table_name: dto.table_name,
+                item: dto.item,
+                condition: dto.condition_expression,
+                expression,
+                return_values,
+            })
+        }
+        OperationName::GetItem => {
+            let dto: KeyedItemRequestDto = parse_json(body)?;
+            Ok(Request::GetItem {
+                table_name: dto.table_name,
+                key: dto.key,
+            })
+        }
+        OperationName::DeleteItem => {
+            let dto: KeyedItemRequestDto = parse_json(body)?;
+            let expression = dto.expression_context();
+            let return_values = parse_return_values(dto.return_values.as_deref())?;
+            Ok(Request::DeleteItem {
+                table_name: dto.table_name,
+                key: dto.key,
+                condition: dto.condition_expression,
+                expression,
+                return_values,
+            })
+        }
+        OperationName::Scan => {
+            let dto: ScanRequestDto = parse_json(body)?;
+            let table_name = dto.table_name.clone();
+            let options = dto.try_read_options()?;
+            Ok(Request::Scan {
+                table_name,
+                options,
+            })
+        }
+        OperationName::Query => {
+            let dto: QueryRequestDto = parse_json(body)?;
+            dto.try_into()
+        }
+        OperationName::UpdateItem => {
+            let dto: UpdateItemRequestDto = parse_json(body)?;
+            dto.try_into()
+        }
+        OperationName::Unknown(name) => Err(ProtocolError::new(
+            ErrorKind::UnknownOperationException,
+            format!("Unknown operation: {name}"),
+        )),
+        unsupported => Err(ProtocolError::new(
+            ErrorKind::UnknownOperationException,
+            format!("Unsupported operation in current protocol phase: {unsupported:?}"),
+        )),
+    }
+}
+
+pub fn encode_response(_operation: &OperationName, response: &Response) -> serde_json::Value {
+    match response {
+        Response::TableDescription(definition) => serde_json::json!({
+            "Table": TableDescriptionDto::from(definition)
+        }),
+        Response::TableNames(table_names) => serde_json::json!({
+            "TableNames": table_names
+        }),
+        Response::Item(Some(item)) => serde_json::json!({
+            "Item": item
+        }),
+        Response::Item(None) => serde_json::json!({}),
+        Response::Attributes(Some(item)) => serde_json::json!({
+            "Attributes": item
+        }),
+        Response::Attributes(None) => serde_json::json!({}),
+        Response::Items(items) => serde_json::json!({
+            "Items": items,
+            "Count": items.len(),
+            "ScannedCount": items.len()
+        }),
+        Response::Read(result) => encode_read_result(result),
+        Response::Empty => serde_json::json!({}),
+        Response::Error(error) => error.to_json_value(),
+    }
+}
+
+fn parse_json<T>(body: &str) -> Result<T, ProtocolError>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    serde_json::from_str(body).map_err(|err| {
+        ProtocolError::new(
+            ErrorKind::SerializationException,
+            format!("Could not parse request JSON: {err}"),
+        )
+    })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct CreateTableRequestDto {
+    table_name: String,
+    key_schema: Vec<KeySchemaElementDto>,
+    attribute_definitions: Vec<AttributeDefinitionDto>,
+}
+
+impl TryFrom<CreateTableRequestDto> for Request {
+    type Error = ProtocolError;
+
+    fn try_from(value: CreateTableRequestDto) -> Result<Self, Self::Error> {
+        let mut partition_key = None;
+        let mut sort_key = None;
+
+        for element in value.key_schema {
+            match element.key_type.as_str() {
+                "HASH" => partition_key = Some(element.attribute_name),
+                "RANGE" => sort_key = Some(element.attribute_name),
+                other => {
+                    return Err(ProtocolError::new(
+                        ErrorKind::ValidationException,
+                        format!("Invalid KeyType: {other}"),
+                    ));
+                }
+            }
+        }
+
+        let partition_key = partition_key.ok_or_else(|| {
+            ProtocolError::new(
+                ErrorKind::ValidationException,
+                "CreateTable requires a HASH key",
+            )
+        })?;
+
+        let attr_types = value
+            .attribute_definitions
+            .into_iter()
+            .map(|definition| {
+                Ok((
+                    definition.attribute_name,
+                    parse_key_type(&definition.attribute_type)?,
+                ))
+            })
+            .collect::<Result<BTreeMap<_, _>, ProtocolError>>()?;
+
+        let partition_key_type = attr_types.get(&partition_key).cloned().ok_or_else(|| {
+            ProtocolError::new(
+                ErrorKind::ValidationException,
+                format!("Missing AttributeDefinition for key: {partition_key}"),
+            )
+        })?;
+
+        let sort_key_type = match &sort_key {
+            Some(name) => Some(attr_types.get(name).cloned().ok_or_else(|| {
+                ProtocolError::new(
+                    ErrorKind::ValidationException,
+                    format!("Missing AttributeDefinition for key: {name}"),
+                )
+            })?),
+            None => None,
+        };
+
+        Ok(Request::CreateTable(TableDefinition::active(
+            value.table_name,
+            KeySchema {
+                partition_key,
+                partition_key_type,
+                sort_key,
+                sort_key_type,
+            },
+        )))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct KeySchemaElementDto {
+    attribute_name: String,
+    key_type: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct AttributeDefinitionDto {
+    attribute_name: String,
+    attribute_type: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct TableNameRequestDto {
+    table_name: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ReadOptionsDto {
+    limit: Option<usize>,
+    exclusive_start_key: Option<AttributeMap>,
+    consistent_read: Option<bool>,
+    select: Option<String>,
+    projection_expression: Option<String>,
+}
+
+impl ReadOptionsDto {
+    fn into_read_options(
+        self,
+        names: Option<&BTreeMap<String, String>>,
+    ) -> Result<ReadOptions, ProtocolError> {
+        if self.limit == Some(0) {
+            return Err(ProtocolError::new(
+                ErrorKind::ValidationException,
+                "Limit must be greater than 0",
+            ));
+        }
+
+        let projection = match self.projection_expression {
+            Some(expression) => Some(parse_projection_expression(&expression, names)?),
+            None => None,
+        };
+
+        let select = match self.select.as_deref() {
+            None => {
+                if projection.is_some() {
+                    Select::SpecificAttributes
+                } else {
+                    Select::AllAttributes
+                }
+            }
+            Some("ALL_ATTRIBUTES") => Select::AllAttributes,
+            Some("SPECIFIC_ATTRIBUTES") => Select::SpecificAttributes,
+            Some("COUNT") => Select::Count,
+            Some(other) => {
+                return Err(ProtocolError::new(
+                    ErrorKind::ValidationException,
+                    format!("Unsupported Select value: {other}"),
+                ));
+            }
+        };
+
+        if matches!(select, Select::SpecificAttributes) && projection.is_none() {
+            return Err(ProtocolError::new(
+                ErrorKind::ValidationException,
+                "SPECIFIC_ATTRIBUTES requires ProjectionExpression",
+            ));
+        }
+
+        Ok(ReadOptions {
+            limit: self.limit,
+            exclusive_start_key: self.exclusive_start_key,
+            consistent_read: self.consistent_read.unwrap_or(false),
+            select,
+            projection,
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct PutItemRequestDto {
+    table_name: String,
+    item: AttributeMap,
+    condition_expression: Option<String>,
+    expression_attribute_names: Option<BTreeMap<String, String>>,
+    expression_attribute_values: Option<AttributeMap>,
+    return_values: Option<String>,
+}
+
+impl PutItemRequestDto {
+    fn expression_context(&self) -> ExpressionContext {
+        ExpressionContext {
+            names: self
+                .expression_attribute_names
+                .as_ref()
+                .cloned()
+                .unwrap_or_default(),
+            values: self
+                .expression_attribute_values
+                .as_ref()
+                .cloned()
+                .unwrap_or_default(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct KeyedItemRequestDto {
+    table_name: String,
+    key: AttributeMap,
+    condition_expression: Option<String>,
+    expression_attribute_names: Option<BTreeMap<String, String>>,
+    expression_attribute_values: Option<AttributeMap>,
+    return_values: Option<String>,
+}
+
+impl KeyedItemRequestDto {
+    fn expression_context(&self) -> ExpressionContext {
+        ExpressionContext {
+            names: self
+                .expression_attribute_names
+                .as_ref()
+                .cloned()
+                .unwrap_or_default(),
+            values: self
+                .expression_attribute_values
+                .as_ref()
+                .cloned()
+                .unwrap_or_default(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct UpdateItemRequestDto {
+    table_name: String,
+    key: AttributeMap,
+    update_expression: String,
+    condition_expression: Option<String>,
+    expression_attribute_names: Option<BTreeMap<String, String>>,
+    expression_attribute_values: Option<AttributeMap>,
+    return_values: Option<String>,
+}
+
+impl TryFrom<UpdateItemRequestDto> for Request {
+    type Error = ProtocolError;
+
+    fn try_from(value: UpdateItemRequestDto) -> Result<Self, Self::Error> {
+        Ok(Request::UpdateItem(UpdateItemRequest {
+            table_name: value.table_name,
+            key: value.key,
+            update_expression: value.update_expression,
+            condition: value.condition_expression,
+            expression: ExpressionContext {
+                names: value.expression_attribute_names.unwrap_or_default(),
+                values: value.expression_attribute_values.unwrap_or_default(),
+            },
+            return_values: parse_return_values(value.return_values.as_deref())?,
+        }))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ScanRequestDto {
+    table_name: String,
+    expression_attribute_names: Option<BTreeMap<String, String>>,
+    #[serde(flatten)]
+    read_options: ReadOptionsDto,
+}
+
+impl ScanRequestDto {
+    fn try_read_options(self) -> Result<ReadOptions, ProtocolError> {
+        self.read_options
+            .into_read_options(self.expression_attribute_names.as_ref())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct QueryRequestDto {
+    table_name: String,
+    key_condition_expression: String,
+    expression_attribute_values: AttributeMap,
+    expression_attribute_names: Option<BTreeMap<String, String>>,
+    scan_index_forward: Option<bool>,
+    #[serde(flatten)]
+    read_options: ReadOptionsDto,
+}
+
+impl TryFrom<QueryRequestDto> for Request {
+    type Error = ProtocolError;
+
+    fn try_from(value: QueryRequestDto) -> Result<Self, Self::Error> {
+        let key_condition = parse_key_condition(
+            &value.key_condition_expression,
+            &value.expression_attribute_values,
+            value.expression_attribute_names.as_ref(),
+        )?;
+        let options = value
+            .read_options
+            .into_read_options(value.expression_attribute_names.as_ref())?;
+
+        Ok(Request::Query(QueryRequest {
+            table_name: value.table_name,
+            key_condition,
+            scan_index_forward: value.scan_index_forward.unwrap_or(true),
+            options,
+        }))
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct TableDescriptionDto<'a> {
+    table_name: &'a str,
+    table_status: &'static str,
+    key_schema: Vec<KeySchemaElementOutDto<'a>>,
+    attribute_definitions: Vec<AttributeDefinitionOutDto<'a>>,
+}
+
+impl<'a> From<&'a TableDefinition> for TableDescriptionDto<'a> {
+    fn from(value: &'a TableDefinition) -> Self {
+        let mut key_schema = vec![KeySchemaElementOutDto {
+            attribute_name: &value.key_schema.partition_key,
+            key_type: "HASH",
+        }];
+        let mut attribute_definitions = vec![AttributeDefinitionOutDto {
+            attribute_name: &value.key_schema.partition_key,
+            attribute_type: key_type_name(&value.key_schema.partition_key_type),
+        }];
+
+        if let Some(sort_key) = &value.key_schema.sort_key {
+            key_schema.push(KeySchemaElementOutDto {
+                attribute_name: sort_key,
+                key_type: "RANGE",
+            });
+            if let Some(sort_key_type) = &value.key_schema.sort_key_type {
+                attribute_definitions.push(AttributeDefinitionOutDto {
+                    attribute_name: sort_key,
+                    attribute_type: key_type_name(sort_key_type),
+                });
+            }
+        }
+
+        Self {
+            table_name: &value.name,
+            table_status: table_status_name(&value.status),
+            key_schema,
+            attribute_definitions,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct KeySchemaElementOutDto<'a> {
+    attribute_name: &'a str,
+    key_type: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct AttributeDefinitionOutDto<'a> {
+    attribute_name: &'a str,
+    attribute_type: &'static str,
+}
+
+fn parse_key_type(value: &str) -> Result<KeyType, ProtocolError> {
+    match value {
+        "S" => Ok(KeyType::S),
+        "N" => Ok(KeyType::N),
+        "B" => Ok(KeyType::B),
+        other => Err(ProtocolError::new(
+            ErrorKind::ValidationException,
+            format!("Invalid AttributeType: {other}"),
+        )),
+    }
+}
+
+fn key_type_name(value: &KeyType) -> &'static str {
+    match value {
+        KeyType::S => "S",
+        KeyType::N => "N",
+        KeyType::B => "B",
+    }
+}
+
+fn table_status_name(value: &TableStatus) -> &'static str {
+    match value {
+        TableStatus::Creating => "CREATING",
+        TableStatus::Active => "ACTIVE",
+        TableStatus::Deleting => "DELETING",
+    }
+}
+
+fn parse_return_values(value: Option<&str>) -> Result<ReturnValues, ProtocolError> {
+    match value.unwrap_or("NONE") {
+        "NONE" => Ok(ReturnValues::None),
+        "ALL_OLD" => Ok(ReturnValues::AllOld),
+        "ALL_NEW" => Ok(ReturnValues::AllNew),
+        "UPDATED_OLD" => Ok(ReturnValues::UpdatedOld),
+        "UPDATED_NEW" => Ok(ReturnValues::UpdatedNew),
+        other => Err(ProtocolError::new(
+            ErrorKind::ValidationException,
+            format!("Unsupported ReturnValues value: {other}"),
+        )),
+    }
+}
+
+fn encode_read_result(result: &ReadResult) -> serde_json::Value {
+    let mut value = serde_json::Map::new();
+    if !matches!(result.select, Select::Count) {
+        value.insert("Items".to_string(), serde_json::json!(result.items));
+    }
+    value.insert("Count".to_string(), serde_json::json!(result.count));
+    value.insert(
+        "ScannedCount".to_string(),
+        serde_json::json!(result.scanned_count),
+    );
+    if let Some(last_evaluated_key) = &result.last_evaluated_key {
+        value.insert(
+            "LastEvaluatedKey".to_string(),
+            serde_json::json!(last_evaluated_key),
+        );
+    }
+    serde_json::Value::Object(value)
+}
+
+fn parse_key_condition(
+    expression: &str,
+    values: &AttributeMap,
+    names: Option<&BTreeMap<String, String>>,
+) -> Result<KeyCondition, ProtocolError> {
+    let tokens = expression.split_whitespace().collect::<Vec<_>>();
+    if tokens.len() < 3 || tokens[1] != "=" {
+        return Err(ProtocolError::new(
+            ErrorKind::ValidationException,
+            format!("Unsupported KeyConditionExpression: {expression}"),
+        ));
+    }
+
+    let partition_key = resolve_attribute_name(tokens[0], names)?;
+    let partition_value = resolve_attribute_value(tokens[2], values)?;
+
+    if tokens.len() == 3 {
+        return Ok(KeyCondition {
+            partition_key,
+            partition_value,
+            sort_key: None,
+            sort_condition: None,
+        });
+    }
+
+    if tokens.len() < 5 || !tokens[3].eq_ignore_ascii_case("AND") {
+        return Err(ProtocolError::new(
+            ErrorKind::ValidationException,
+            format!("Unsupported KeyConditionExpression: {expression}"),
+        ));
+    }
+
+    let rest = expression
+        .splitn(2, tokens[2])
+        .nth(1)
+        .and_then(|tail| tail.trim_start().strip_prefix("AND"))
+        .map(str::trim)
+        .ok_or_else(|| {
+            ProtocolError::new(
+                ErrorKind::ValidationException,
+                format!("Unsupported KeyConditionExpression: {expression}"),
+            )
+        })?;
+    let (sort_key, sort_condition) = parse_sort_condition(rest, values, names)?;
+
+    Ok(KeyCondition {
+        partition_key,
+        partition_value,
+        sort_key: Some(sort_key),
+        sort_condition: Some(sort_condition),
+    })
+}
+
+fn parse_sort_condition(
+    expression: &str,
+    values: &AttributeMap,
+    names: Option<&BTreeMap<String, String>>,
+) -> Result<(String, SortCondition), ProtocolError> {
+    if expression
+        .get(.."begins_with(".len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("begins_with("))
+    {
+        let inside = expression
+            .trim()
+            .strip_prefix("begins_with(")
+            .and_then(|value| value.strip_suffix(')'))
+            .ok_or_else(|| {
+                ProtocolError::new(
+                    ErrorKind::ValidationException,
+                    format!("Unsupported sort key condition: {expression}"),
+                )
+            })?;
+        let (name, value) = inside.split_once(',').ok_or_else(|| {
+            ProtocolError::new(
+                ErrorKind::ValidationException,
+                format!("Unsupported sort key condition: {expression}"),
+            )
+        })?;
+        return Ok((
+            resolve_attribute_name(name.trim(), names)?,
+            SortCondition::BeginsWith(resolve_attribute_value(value.trim(), values)?),
+        ));
+    }
+
+    let tokens = expression.split_whitespace().collect::<Vec<_>>();
+    match tokens.as_slice() {
+        [name, "=", value] => Ok((
+            resolve_attribute_name(name, names)?,
+            SortCondition::Equal(resolve_attribute_value(value, values)?),
+        )),
+        [name, between, lower, and, upper]
+            if between.eq_ignore_ascii_case("BETWEEN") && and.eq_ignore_ascii_case("AND") =>
+        {
+            Ok((
+                resolve_attribute_name(name, names)?,
+                SortCondition::Between {
+                    lower: resolve_attribute_value(lower, values)?,
+                    upper: resolve_attribute_value(upper, values)?,
+                },
+            ))
+        }
+        _ => Err(ProtocolError::new(
+            ErrorKind::ValidationException,
+            format!("Unsupported sort key condition: {expression}"),
+        )),
+    }
+}
+
+fn resolve_attribute_name(
+    token: &str,
+    names: Option<&BTreeMap<String, String>>,
+) -> Result<String, ProtocolError> {
+    let token = token.trim();
+    if token.starts_with('#') {
+        return names
+            .and_then(|names| names.get(token))
+            .cloned()
+            .ok_or_else(|| {
+                ProtocolError::new(
+                    ErrorKind::ValidationException,
+                    format!("Missing ExpressionAttributeNames entry for {token}"),
+                )
+            });
+    }
+    Ok(token.to_string())
+}
+
+fn resolve_attribute_value(
+    token: &str,
+    values: &AttributeMap,
+) -> Result<AttributeValue, ProtocolError> {
+    let token = token.trim();
+    if !token.starts_with(':') {
+        return Err(ProtocolError::new(
+            ErrorKind::ValidationException,
+            format!("Expected expression attribute value token, got {token}"),
+        ));
+    }
+
+    values.get(token).cloned().ok_or_else(|| {
+        ProtocolError::new(
+            ErrorKind::ValidationException,
+            format!("Missing ExpressionAttributeValues entry for {token}"),
+        )
+    })
+}
+
+fn parse_projection_expression(
+    expression: &str,
+    names: Option<&BTreeMap<String, String>>,
+) -> Result<Vec<String>, ProtocolError> {
+    let mut projection = Vec::new();
+    for raw in expression.split(',') {
+        let token = raw.trim();
+        if token.is_empty() {
+            return Err(ProtocolError::new(
+                ErrorKind::ValidationException,
+                format!("Invalid ProjectionExpression: {expression}"),
+            ));
+        }
+        projection.push(resolve_projection_path(token, names)?);
+    }
+    Ok(projection)
+}
+
+fn resolve_projection_path(
+    token: &str,
+    names: Option<&BTreeMap<String, String>>,
+) -> Result<String, ProtocolError> {
+    let Some(names) = names else {
+        return Ok(token.to_string());
+    };
+
+    let mut resolved = String::new();
+    let mut pos = 0;
+    while pos < token.len() {
+        let ch = token[pos..].chars().next().expect("valid char boundary");
+        if ch != '#' {
+            resolved.push(ch);
+            pos += ch.len_utf8();
+            continue;
+        }
+
+        let mut end = pos + ch.len_utf8();
+        while end < token.len() {
+            let next = token[end..].chars().next().expect("valid char boundary");
+            if next == '.' || next == '[' || next == ']' {
+                break;
+            }
+            end += next.len_utf8();
+        }
+
+        let alias = &token[pos..end];
+        let replacement = names.get(alias).ok_or_else(|| {
+            ProtocolError::new(
+                ErrorKind::ValidationException,
+                format!("Missing ExpressionAttributeNames entry for {alias}"),
+            )
+        })?;
+        resolved.push_str(replacement);
+        pos = end;
+    }
+    Ok(resolved)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::AttributeValue;
+
+    #[test]
+    fn decodes_create_table_request() {
+        let body = json!({
+            "TableName": "Users",
+            "KeySchema": [
+                {"AttributeName": "pk", "KeyType": "HASH"},
+                {"AttributeName": "sk", "KeyType": "RANGE"}
+            ],
+            "AttributeDefinitions": [
+                {"AttributeName": "pk", "AttributeType": "S"},
+                {"AttributeName": "sk", "AttributeType": "N"}
+            ]
+        })
+        .to_string();
+
+        let decoded = decode_request(&OperationName::CreateTable, &body).unwrap();
+        let Request::CreateTable(table) = decoded else {
+            panic!("expected CreateTable");
+        };
+
+        assert_eq!(table.name, "Users");
+        assert_eq!(table.key_schema.partition_key, "pk");
+        assert_eq!(table.key_schema.partition_key_type, KeyType::S);
+        assert_eq!(table.key_schema.sort_key.as_deref(), Some("sk"));
+        assert_eq!(table.key_schema.sort_key_type, Some(KeyType::N));
+    }
+
+    #[test]
+    fn decodes_item_requests_with_attribute_maps() {
+        let body = json!({
+            "TableName": "Users",
+            "Key": {
+                "pk": {"S": "u#1"},
+                "sk": {"N": "1"}
+            }
+        })
+        .to_string();
+
+        let decoded = decode_request(&OperationName::GetItem, &body).unwrap();
+        let Request::GetItem { table_name, key } = decoded else {
+            panic!("expected GetItem");
+        };
+
+        assert_eq!(table_name, "Users");
+        assert_eq!(key["pk"], AttributeValue::S("u#1".to_string()));
+        assert_eq!(key["sk"], AttributeValue::N("1".to_string()));
+    }
+
+    #[test]
+    fn decodes_all_tier1_request_dtos() {
+        assert_eq!(
+            decode_request(&OperationName::ListTables, "{}").unwrap(),
+            Request::ListTables
+        );
+        assert_eq!(
+            decode_request(
+                &OperationName::DescribeTable,
+                &json!({ "TableName": "Users" }).to_string()
+            )
+            .unwrap(),
+            Request::DescribeTable {
+                table_name: "Users".to_string()
+            }
+        );
+        assert_eq!(
+            decode_request(
+                &OperationName::DeleteTable,
+                &json!({ "TableName": "Users" }).to_string()
+            )
+            .unwrap(),
+            Request::DeleteTable {
+                table_name: "Users".to_string()
+            }
+        );
+        assert_eq!(
+            decode_request(
+                &OperationName::Scan,
+                &json!({ "TableName": "Users" }).to_string()
+            )
+            .unwrap(),
+            Request::Scan {
+                table_name: "Users".to_string(),
+                options: ReadOptions::default(),
+            }
+        );
+
+        let put = decode_request(
+            &OperationName::PutItem,
+            &json!({
+                "TableName": "Users",
+                "Item": {
+                    "pk": {"S": "u#1"},
+                    "name": {"S": "Ada"}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let Request::PutItem {
+            table_name, item, ..
+        } = put
+        else {
+            panic!("expected PutItem");
+        };
+        assert_eq!(table_name, "Users");
+        assert_eq!(item["name"], AttributeValue::S("Ada".to_string()));
+
+        let deleted = decode_request(
+            &OperationName::DeleteItem,
+            &json!({
+                "TableName": "Users",
+                "Key": {"pk": {"S": "u#1"}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let Request::DeleteItem {
+            table_name, key, ..
+        } = deleted
+        else {
+            panic!("expected DeleteItem");
+        };
+        assert_eq!(table_name, "Users");
+        assert_eq!(key["pk"], AttributeValue::S("u#1".to_string()));
+    }
+
+    #[test]
+    fn decodes_expression_write_request_dtos() {
+        let put = decode_request(
+            &OperationName::PutItem,
+            &json!({
+                "TableName": "Users",
+                "Item": {"pk": {"S": "u#1"}},
+                "ConditionExpression": "attribute_not_exists(#pk)",
+                "ExpressionAttributeNames": {"#pk": "pk"},
+                "ReturnValues": "ALL_OLD"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let Request::PutItem {
+            condition,
+            expression,
+            return_values,
+            ..
+        } = put
+        else {
+            panic!("expected PutItem");
+        };
+        assert_eq!(condition.as_deref(), Some("attribute_not_exists(#pk)"));
+        assert_eq!(expression.names["#pk"], "pk");
+        assert_eq!(return_values, ReturnValues::AllOld);
+
+        let update = decode_request(
+            &OperationName::UpdateItem,
+            &json!({
+                "TableName": "Users",
+                "Key": {"pk": {"S": "u#1"}},
+                "UpdateExpression": "SET visits = visits + :inc",
+                "ConditionExpression": "attribute_exists(pk)",
+                "ExpressionAttributeValues": {
+                    ":inc": {"N": "1"}
+                },
+                "ReturnValues": "UPDATED_NEW"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let Request::UpdateItem(update) = update else {
+            panic!("expected UpdateItem");
+        };
+        assert_eq!(update.update_expression, "SET visits = visits + :inc");
+        assert_eq!(
+            update.expression.values[":inc"],
+            AttributeValue::N("1".to_string())
+        );
+        assert_eq!(update.return_values, ReturnValues::UpdatedNew);
+    }
+
+    #[test]
+    fn decodes_query_request_dtos() {
+        let decoded = decode_request(
+            &OperationName::Query,
+            &json!({
+                "TableName": "Users",
+                "KeyConditionExpression": "pk = :pk",
+                "ExpressionAttributeValues": {
+                    ":pk": {"S": "u#1"}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let Request::Query(query) = decoded else {
+            panic!("expected Query");
+        };
+        assert_eq!(query.table_name, "Users");
+        assert_eq!(query.key_condition.partition_key, "pk");
+        assert_eq!(
+            query.key_condition.partition_value,
+            AttributeValue::S("u#1".to_string())
+        );
+        assert_eq!(query.key_condition.sort_key, None);
+        assert!(query.scan_index_forward);
+
+        let decoded = decode_request(
+            &OperationName::Query,
+            &json!({
+                "TableName": "Users",
+                "KeyConditionExpression": "#pk = :pk AND begins_with(#sk, :prefix)",
+                "ExpressionAttributeNames": {
+                    "#pk": "pk",
+                    "#sk": "sk"
+                },
+                "ExpressionAttributeValues": {
+                    ":pk": {"S": "u#1"},
+                    ":prefix": {"S": "order#"}
+                },
+                "ScanIndexForward": false
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let Request::Query(query) = decoded else {
+            panic!("expected Query");
+        };
+        assert_eq!(query.key_condition.partition_key, "pk");
+        assert_eq!(query.key_condition.sort_key.as_deref(), Some("sk"));
+        assert_eq!(
+            query.key_condition.sort_condition,
+            Some(SortCondition::BeginsWith(AttributeValue::S(
+                "order#".to_string()
+            )))
+        );
+        assert!(!query.scan_index_forward);
+
+        let decoded = decode_request(
+            &OperationName::Query,
+            &json!({
+                "TableName": "Users",
+                "KeyConditionExpression": "pk = :pk AND sk BETWEEN :lo AND :hi",
+                "ExpressionAttributeValues": {
+                    ":pk": {"S": "u#1"},
+                    ":lo": {"N": "10"},
+                    ":hi": {"N": "20"}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let Request::Query(query) = decoded else {
+            panic!("expected Query");
+        };
+        assert_eq!(
+            query.key_condition.sort_condition,
+            Some(SortCondition::Between {
+                lower: AttributeValue::N("10".to_string()),
+                upper: AttributeValue::N("20".to_string())
+            })
+        );
+    }
+
+    #[test]
+    fn decodes_read_options_for_scan_and_query() {
+        let decoded = decode_request(
+            &OperationName::Scan,
+            &json!({
+                "TableName": "Users",
+                "Limit": 2,
+                "ConsistentRead": true,
+                "ExclusiveStartKey": {
+                    "pk": {"S": "user#1"}
+                },
+                "ProjectionExpression": "#pk, profile.city, tags[0]",
+                "ExpressionAttributeNames": {
+                    "#pk": "pk"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let Request::Scan {
+            table_name,
+            options,
+        } = decoded
+        else {
+            panic!("expected Scan");
+        };
+        assert_eq!(table_name, "Users");
+        assert_eq!(options.limit, Some(2));
+        assert!(options.consistent_read);
+        assert_eq!(
+            options.exclusive_start_key.unwrap()["pk"],
+            AttributeValue::S("user#1".to_string())
+        );
+        assert_eq!(
+            options.projection,
+            Some(vec![
+                "pk".to_string(),
+                "profile.city".to_string(),
+                "tags[0]".to_string()
+            ])
+        );
+        assert_eq!(options.select, Select::SpecificAttributes);
+
+        let decoded = decode_request(
+            &OperationName::Query,
+            &json!({
+                "TableName": "Users",
+                "KeyConditionExpression": "#pk = :pk",
+                "ExpressionAttributeNames": {
+                    "#pk": "pk",
+                    "#name": "name"
+                },
+                "ExpressionAttributeValues": {
+                    ":pk": {"S": "user#1"}
+                },
+                "Select": "COUNT",
+                "ProjectionExpression": "#name"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let Request::Query(query) = decoded else {
+            panic!("expected Query");
+        };
+        assert_eq!(query.options.select, Select::Count);
+        assert_eq!(query.options.projection, Some(vec!["name".to_string()]));
+    }
+
+    #[test]
+    fn encodes_table_names_response() {
+        let encoded = encode_response(
+            &OperationName::ListTables,
+            &Response::TableNames(vec!["Users".to_string()]),
+        );
+
+        assert_eq!(encoded, json!({ "TableNames": ["Users"] }));
+    }
+
+    #[test]
+    fn encodes_item_and_scan_responses() {
+        let item = BTreeMap::from([("pk".to_string(), AttributeValue::S("u#1".to_string()))]);
+
+        assert_eq!(
+            encode_response(&OperationName::GetItem, &Response::Item(Some(item.clone()))),
+            json!({ "Item": item })
+        );
+        assert_eq!(
+            encode_response(
+                &OperationName::DeleteItem,
+                &Response::Attributes(Some(item.clone()))
+            ),
+            json!({ "Attributes": item })
+        );
+        assert_eq!(
+            encode_response(&OperationName::GetItem, &Response::Item(None)),
+            json!({})
+        );
+        assert_eq!(
+            encode_response(&OperationName::Scan, &Response::Items(vec![item])),
+            json!({
+                "Items": [{"pk": {"S": "u#1"}}],
+                "Count": 1,
+                "ScannedCount": 1
+            })
+        );
+        assert_eq!(
+            encode_response(&OperationName::PutItem, &Response::Empty),
+            json!({})
+        );
+    }
+
+    #[test]
+    fn encodes_paginated_read_responses() {
+        let item = BTreeMap::from([("pk".to_string(), AttributeValue::S("u#1".to_string()))]);
+        let encoded = encode_response(
+            &OperationName::Scan,
+            &Response::Read(ReadResult {
+                items: vec![item.clone()],
+                count: 1,
+                scanned_count: 2,
+                last_evaluated_key: Some(item.clone()),
+                select: Select::AllAttributes,
+            }),
+        );
+
+        assert_eq!(encoded["Items"], json!([{ "pk": {"S": "u#1"} }]));
+        assert_eq!(encoded["Count"], 1);
+        assert_eq!(encoded["ScannedCount"], 2);
+        assert_eq!(encoded["LastEvaluatedKey"], json!({ "pk": {"S": "u#1"} }));
+
+        let encoded = encode_response(
+            &OperationName::Query,
+            &Response::Read(ReadResult {
+                items: vec![item],
+                count: 1,
+                scanned_count: 1,
+                last_evaluated_key: None,
+                select: Select::Count,
+            }),
+        );
+        assert!(encoded.get("Items").is_none());
+        assert_eq!(encoded["Count"], 1);
+    }
+
+    #[test]
+    fn encodes_table_description_response() {
+        let table = TableDefinition::active(
+            "Users",
+            KeySchema {
+                partition_key: "pk".to_string(),
+                partition_key_type: KeyType::S,
+                sort_key: None,
+                sort_key_type: None,
+            },
+        );
+        let encoded = encode_response(
+            &OperationName::CreateTable,
+            &Response::TableDescription(table),
+        );
+
+        assert_eq!(encoded["Table"]["TableName"], "Users");
+        assert_eq!(encoded["Table"]["TableStatus"], "ACTIVE");
+        assert_eq!(
+            encoded["Table"]["KeySchema"],
+            json!([{ "AttributeName": "pk", "KeyType": "HASH" }])
+        );
+    }
+
+    #[test]
+    fn encodes_error_envelope() {
+        let error = ProtocolError::new(ErrorKind::ValidationException, "bad input");
+        let encoded = error.to_json_value();
+
+        assert_eq!(
+            encoded,
+            json!({
+                "__type": "com.amazon.coral.service#ValidationException",
+                "message": "bad input"
+            })
+        );
+        assert_eq!(error.status_code(), 400);
+    }
+}

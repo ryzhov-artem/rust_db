@@ -1,0 +1,16 @@
+{
+  "name": "rustdb-aws-sdk-smoke",
+  "version": "0.1.0",
+  "private": true,
+  "type": "commonjs",
+  "description": "Small CommonJS AWS SDK smoke tests for local DynamoDB-compatible targets.",
+  "scripts": {
+    "test": "npm run test:rustdb",
+    "test:rustdb": "node scripts/smoke-rustdb.cjs",
+    "test:expressions": "node scripts/smoke-expressions.cjs"
+  },
+  "dependencies": {
+    "@aws-sdk/client-dynamodb": "^3.0.0",
+    "@aws-sdk/lib-dynamodb": "^3.0.0"
+  }
+}

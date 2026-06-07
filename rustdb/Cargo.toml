@@ -1,0 +1,16 @@
+[workspace]
+members = [
+    "crates/protocol",
+    "crates/storage",
+    "crates/storage-memory",
+    "crates/engine",
+    "crates/http",
+    "crates/server",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.85"
+

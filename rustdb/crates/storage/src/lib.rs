@@ -1,0 +1,66 @@
+use rustdb_protocol::{AttributeMap, AttributeValue, Key, ProtocolError, TableDefinition};
+
+pub type StorageResult<T> = Result<OperationResult<T>, ProtocolError>;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OperationResult<T> {
+    pub output: T,
+    pub consumed_capacity: Option<ConsumedCapacity>,
+}
+
+impl<T> OperationResult<T> {
+    pub fn new(output: T) -> Self {
+        Self {
+            output,
+            consumed_capacity: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConsumedCapacity {
+    pub table_name: Option<String>,
+    pub capacity_units: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SortKeyCondition {
+    Equal(AttributeValue),
+    BeginsWith(AttributeValue),
+    Between {
+        lower: AttributeValue,
+        upper: AttributeValue,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadPage {
+    pub items: Vec<AttributeMap>,
+    pub scanned_count: usize,
+    pub last_evaluated_key: Option<AttributeMap>,
+}
+
+pub trait Storage {
+    fn create_table(&mut self, definition: TableDefinition) -> StorageResult<()>;
+    fn table_metadata(&self, table_name: &str) -> StorageResult<TableDefinition>;
+    fn list_tables(&self) -> StorageResult<Vec<String>>;
+    fn delete_table(&mut self, table_name: &str) -> StorageResult<TableDefinition>;
+    fn put_item(&mut self, table_name: &str, key: Key, item: AttributeMap) -> StorageResult<()>;
+    fn get_item(&self, table_name: &str, key: &Key) -> StorageResult<Option<AttributeMap>>;
+    fn delete_item(&mut self, table_name: &str, key: &Key) -> StorageResult<Option<AttributeMap>>;
+    fn scan(
+        &self,
+        table_name: &str,
+        exclusive_start_key: Option<&Key>,
+        limit: Option<usize>,
+    ) -> StorageResult<ReadPage>;
+    fn query(
+        &self,
+        table_name: &str,
+        partition: &AttributeValue,
+        sort_condition: Option<&SortKeyCondition>,
+        scan_index_forward: bool,
+        exclusive_start_key: Option<&Key>,
+        limit: Option<usize>,
+    ) -> StorageResult<ReadPage>;
+}

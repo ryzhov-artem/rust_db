@@ -1,0 +1,13 @@
+[package]
+name = "rustdb-engine"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rustdb-protocol = { path = "../protocol" }
+rustdb-storage = { path = "../storage" }
+
+[dev-dependencies]
+rustdb-storage-memory = { path = "../storage-memory" }
