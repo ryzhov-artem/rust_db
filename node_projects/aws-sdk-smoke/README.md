@@ -28,6 +28,9 @@ Run the SDK smoke test:
 ```bash
 cd /Users/artemrizhov/Desktop/winc/dynamo/node_projects/aws-sdk-smoke
 npm run test:rustdb
+npm run test:expressions
+npm run test:indexes
+npm run test:batch-transactions
 ```
 
 The default endpoint is `http://127.0.0.1:8002`. Override it when comparing

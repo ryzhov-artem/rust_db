@@ -55,6 +55,7 @@ pub trait Storage {
         exclusive_start_key: Option<&Key>,
         limit: Option<usize>,
     ) -> StorageResult<ReadPage>;
+    #[allow(clippy::too_many_arguments)]
     fn query(
         &self,
         table_name: &str,

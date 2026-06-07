@@ -160,6 +160,7 @@ impl Storage for MemoryStorage {
         )))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn query(
         &self,
         table_name: &str,
@@ -323,12 +324,7 @@ fn index_query_values<'a>(
                     .map(|condition| sort_matches(entry.index_key.sort.as_ref(), condition))
                     .unwrap_or(true)
         })
-        .filter_map(|(_, table_key)| {
-            table
-                .items
-                .get_key_value(table_key)
-                .map(|(key, stored)| (key, stored))
-        })
+        .filter_map(|(_, table_key)| table.items.get_key_value(table_key))
         .collect())
 }
 
@@ -339,12 +335,7 @@ fn index_values<'a>(
     index
         .entries
         .values()
-        .filter_map(|table_key| {
-            table
-                .items
-                .get_key_value(table_key)
-                .map(|(key, stored)| (key, stored))
-        })
+        .filter_map(|table_key| table.items.get_key_value(table_key))
         .collect()
 }
 

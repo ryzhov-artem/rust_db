@@ -506,6 +506,224 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn raw_http_batch_and_transaction_round_trip() {
+        let (addr, server) = spawn_server(HttpConfig::aws_sdk()).await;
+
+        let response = post(
+            &addr,
+            "CreateTable",
+            &json!({
+                "TableName": "Users",
+                "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+                "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}]
+            })
+            .to_string(),
+            DYNAMODB_JSON_CONTENT_TYPE,
+            true,
+        )
+        .await;
+        assert_eq!(response.status, 200);
+
+        let response = post(
+            &addr,
+            "BatchWriteItem",
+            &json!({
+                "RequestItems": {
+                    "Users": [
+                        {
+                            "PutRequest": {
+                                "Item": {
+                                    "pk": {"S": "u#1"},
+                                    "name": {"S": "Ada"},
+                                    "visits": {"N": "1"},
+                                    "hidden": {"S": "secret"}
+                                }
+                            }
+                        },
+                        {
+                            "PutRequest": {
+                                "Item": {
+                                    "pk": {"S": "u#2"},
+                                    "name": {"S": "Byron"}
+                                }
+                            }
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+            DYNAMODB_JSON_CONTENT_TYPE,
+            true,
+        )
+        .await;
+        assert_eq!(response.status, 200);
+        assert_eq!(response.json()["UnprocessedItems"], json!({}));
+
+        let response = post(
+            &addr,
+            "BatchGetItem",
+            &json!({
+                "RequestItems": {
+                    "Users": {
+                        "Keys": [
+                            {"pk": {"S": "u#1"}},
+                            {"pk": {"S": "u#2"}}
+                        ],
+                        "ProjectionExpression": "pk, name"
+                    }
+                }
+            })
+            .to_string(),
+            DYNAMODB_JSON_CONTENT_TYPE,
+            true,
+        )
+        .await;
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            response.json()["Responses"]["Users"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            response.json()["Responses"]["Users"][0]["name"],
+            json!({"S": "Ada"})
+        );
+        assert!(
+            response.json()["Responses"]["Users"][0]
+                .get("hidden")
+                .is_none()
+        );
+
+        let response = post(
+            &addr,
+            "TransactGetItems",
+            &json!({
+                "TransactItems": [
+                    {
+                        "Get": {
+                            "TableName": "Users",
+                            "Key": {"pk": {"S": "u#1"}},
+                            "ProjectionExpression": "name"
+                        }
+                    },
+                    {
+                        "Get": {
+                            "TableName": "Users",
+                            "Key": {"pk": {"S": "u#missing"}}
+                        }
+                    }
+                ]
+            })
+            .to_string(),
+            DYNAMODB_JSON_CONTENT_TYPE,
+            true,
+        )
+        .await;
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            response.json()["Responses"][0]["Item"]["name"],
+            json!({"S": "Ada"})
+        );
+        assert_eq!(response.json()["Responses"][1], json!({}));
+
+        let response = post(
+            &addr,
+            "TransactWriteItems",
+            &json!({
+                "TransactItems": [
+                    {
+                        "Update": {
+                            "TableName": "Users",
+                            "Key": {"pk": {"S": "u#1"}},
+                            "UpdateExpression": "SET visits = visits + :inc",
+                            "ExpressionAttributeValues": {
+                                ":inc": {"N": "2"}
+                            }
+                        }
+                    },
+                    {
+                        "Delete": {
+                            "TableName": "Users",
+                            "Key": {"pk": {"S": "u#2"}},
+                            "ConditionExpression": "attribute_exists(pk)"
+                        }
+                    },
+                    {
+                        "Put": {
+                            "TableName": "Users",
+                            "Item": {
+                                "pk": {"S": "u#3"},
+                                "name": {"S": "Curry"}
+                            },
+                            "ConditionExpression": "attribute_not_exists(pk)"
+                        }
+                    }
+                ]
+            })
+            .to_string(),
+            DYNAMODB_JSON_CONTENT_TYPE,
+            true,
+        )
+        .await;
+        assert_eq!(response.status, 200);
+        assert_eq!(response.json(), json!({}));
+
+        let response = post(
+            &addr,
+            "TransactWriteItems",
+            &json!({
+                "TransactItems": [
+                    {
+                        "Put": {
+                            "TableName": "Users",
+                            "Item": {"pk": {"S": "u#4"}}
+                        }
+                    },
+                    {
+                        "ConditionCheck": {
+                            "TableName": "Users",
+                            "Key": {"pk": {"S": "u#1"}},
+                            "ConditionExpression": "attribute_not_exists(pk)"
+                        }
+                    }
+                ]
+            })
+            .to_string(),
+            DYNAMODB_JSON_CONTENT_TYPE,
+            true,
+        )
+        .await;
+        assert_eq!(response.status, 400);
+        assert_eq!(
+            response.json()["__type"],
+            "com.amazon.coral.service#TransactionCanceledException"
+        );
+        assert_eq!(
+            response.json()["CancellationReasons"][1]["Code"],
+            "ConditionalCheckFailed"
+        );
+
+        let response = post(
+            &addr,
+            "GetItem",
+            &json!({
+                "TableName": "Users",
+                "Key": {"pk": {"S": "u#4"}}
+            })
+            .to_string(),
+            DYNAMODB_JSON_CONTENT_TYPE,
+            true,
+        )
+        .await;
+        assert_eq!(response.status, 200);
+        assert_eq!(response.json(), json!({}));
+
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn strict_mode_rejects_missing_auth_but_fast_tests_allows_it() {
         let (addr, server) = spawn_server(HttpConfig::aws_sdk()).await;
         let response = post(&addr, "ListTables", "{}", DYNAMODB_JSON_CONTENT_TYPE, false).await;
@@ -571,7 +789,7 @@ mod tests {
     ) -> RawResponse {
         let mut headers = format!(
             "POST / HTTP/1.1\r\nHost: {addr}\r\nX-Amz-Target: DynamoDB_20120810.{target}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
-            body.as_bytes().len()
+            body.len()
         );
         if include_auth {
             headers.push_str("X-Amz-Date: 20260606T000000Z\r\n");

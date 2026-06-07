@@ -106,6 +106,10 @@ pub enum Request {
         return_values: ReturnValues,
     },
     UpdateItem(UpdateItemRequest),
+    BatchGetItem(BatchGetRequest),
+    BatchWriteItem(BatchWriteRequest),
+    TransactGetItems(TransactGetRequest),
+    TransactWriteItems(TransactWriteRequest),
     Scan {
         table_name: String,
         options: ReadOptions,
@@ -121,8 +125,92 @@ pub enum Response {
     Attributes(Option<AttributeMap>),
     Items(Vec<AttributeMap>),
     Read(ReadResult),
+    BatchGet(BatchGetResult),
+    BatchWrite(BatchWriteResult),
+    TransactGet(TransactGetResult),
+    TransactWrite,
     Empty,
     Error(ProtocolError),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchGetRequest {
+    pub request_items: BTreeMap<String, BatchGetTableRequest>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchGetTableRequest {
+    pub keys: Vec<AttributeMap>,
+    pub consistent_read: bool,
+    pub projection: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchGetResult {
+    pub responses: BTreeMap<String, Vec<AttributeMap>>,
+    pub unprocessed_keys: BTreeMap<String, BatchGetTableRequest>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchWriteRequest {
+    pub request_items: BTreeMap<String, Vec<BatchWriteItem>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BatchWriteItem {
+    Put { item: AttributeMap },
+    Delete { key: AttributeMap },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchWriteResult {
+    pub unprocessed_items: BTreeMap<String, Vec<BatchWriteItem>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransactGetRequest {
+    pub items: Vec<TransactGetItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransactGetItem {
+    pub table_name: String,
+    pub key: AttributeMap,
+    pub projection: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransactGetResult {
+    pub responses: Vec<Option<AttributeMap>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransactWriteRequest {
+    pub items: Vec<TransactWriteItem>,
+    pub client_request_token: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransactWriteItem {
+    Put {
+        table_name: String,
+        item: AttributeMap,
+        condition: Option<String>,
+        expression: ExpressionContext,
+    },
+    Update(UpdateItemRequest),
+    Delete {
+        table_name: String,
+        key: AttributeMap,
+        condition: Option<String>,
+        expression: ExpressionContext,
+    },
+    ConditionCheck {
+        table_name: String,
+        key: AttributeMap,
+        condition: String,
+        expression: ExpressionContext,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

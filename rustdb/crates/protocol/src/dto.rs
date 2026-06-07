@@ -3,10 +3,12 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AttributeMap, AttributeValue, ErrorKind, ExpressionContext, IndexKind, IndexProjection,
-    KeyCondition, KeySchema, KeyType, OperationName, ProtocolError, QueryRequest, ReadOptions,
-    ReadResult, Request, Response, ReturnValues, SecondaryIndexDefinition, Select, SortCondition,
-    TableDefinition, TableStatus, UpdateItemRequest,
+    AttributeMap, AttributeValue, BatchGetRequest, BatchGetResult, BatchGetTableRequest,
+    BatchWriteItem, BatchWriteRequest, BatchWriteResult, ErrorKind, ExpressionContext, IndexKind,
+    IndexProjection, KeyCondition, KeySchema, KeyType, OperationName, ProtocolError, QueryRequest,
+    ReadOptions, ReadResult, Request, Response, ReturnValues, SecondaryIndexDefinition, Select,
+    SortCondition, TableDefinition, TableStatus, TransactGetItem, TransactGetRequest,
+    TransactGetResult, TransactWriteItem, TransactWriteRequest, UpdateItemRequest,
 };
 
 pub fn decode_request(operation: &OperationName, body: &str) -> Result<Request, ProtocolError> {
@@ -79,6 +81,22 @@ pub fn decode_request(operation: &OperationName, body: &str) -> Result<Request, 
             let dto: UpdateItemRequestDto = parse_json(body)?;
             dto.try_into()
         }
+        OperationName::BatchGetItem => {
+            let dto: BatchGetItemRequestDto = parse_json(body)?;
+            dto.try_into()
+        }
+        OperationName::BatchWriteItem => {
+            let dto: BatchWriteItemRequestDto = parse_json(body)?;
+            dto.try_into()
+        }
+        OperationName::TransactGetItems => {
+            let dto: TransactGetItemsRequestDto = parse_json(body)?;
+            dto.try_into()
+        }
+        OperationName::TransactWriteItems => {
+            let dto: TransactWriteItemsRequestDto = parse_json(body)?;
+            dto.try_into()
+        }
         OperationName::Unknown(name) => Err(ProtocolError::new(
             ErrorKind::UnknownOperationException,
             format!("Unknown operation: {name}"),
@@ -112,6 +130,10 @@ pub fn encode_response(_operation: &OperationName, response: &Response) -> serde
             "ScannedCount": items.len()
         }),
         Response::Read(result) => encode_read_result(result),
+        Response::BatchGet(result) => encode_batch_get_result(result),
+        Response::BatchWrite(result) => encode_batch_write_result(result),
+        Response::TransactGet(result) => encode_transact_get_result(result),
+        Response::TransactWrite => serde_json::json!({}),
         Response::Empty => serde_json::json!({}),
         Response::Error(error) => error.to_json_value(),
     }
@@ -353,6 +375,215 @@ impl TryFrom<UpdateItemRequestDto> for Request {
                 values: value.expression_attribute_values.unwrap_or_default(),
             },
             return_values: parse_return_values(value.return_values.as_deref())?,
+        }))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct BatchGetItemRequestDto {
+    request_items: BTreeMap<String, BatchGetTableRequestDto>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct BatchGetTableRequestDto {
+    keys: Vec<AttributeMap>,
+    consistent_read: Option<bool>,
+    expression_attribute_names: Option<BTreeMap<String, String>>,
+    projection_expression: Option<String>,
+}
+
+impl TryFrom<BatchGetItemRequestDto> for Request {
+    type Error = ProtocolError;
+
+    fn try_from(value: BatchGetItemRequestDto) -> Result<Self, Self::Error> {
+        let mut request_items = BTreeMap::new();
+        for (table_name, request) in value.request_items {
+            let projection = match request.projection_expression {
+                Some(expression) => Some(parse_projection_expression(
+                    &expression,
+                    request.expression_attribute_names.as_ref(),
+                )?),
+                None => None,
+            };
+            request_items.insert(
+                table_name,
+                BatchGetTableRequest {
+                    keys: request.keys,
+                    consistent_read: request.consistent_read.unwrap_or(false),
+                    projection,
+                },
+            );
+        }
+        Ok(Request::BatchGetItem(BatchGetRequest { request_items }))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct BatchWriteItemRequestDto {
+    request_items: BTreeMap<String, Vec<BatchWriteActionDto>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct BatchWriteActionDto {
+    put_request: Option<BatchWritePutDto>,
+    delete_request: Option<BatchWriteDeleteDto>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct BatchWritePutDto {
+    item: AttributeMap,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct BatchWriteDeleteDto {
+    key: AttributeMap,
+}
+
+impl TryFrom<BatchWriteItemRequestDto> for Request {
+    type Error = ProtocolError;
+
+    fn try_from(value: BatchWriteItemRequestDto) -> Result<Self, Self::Error> {
+        let mut request_items = BTreeMap::new();
+        for (table_name, actions) in value.request_items {
+            let mut converted = Vec::new();
+            for action in actions {
+                match (action.put_request, action.delete_request) {
+                    (Some(put), None) => converted.push(BatchWriteItem::Put { item: put.item }),
+                    (None, Some(delete)) => {
+                        converted.push(BatchWriteItem::Delete { key: delete.key });
+                    }
+                    _ => {
+                        return Err(ProtocolError::new(
+                            ErrorKind::ValidationException,
+                            "Each BatchWriteItem action must contain exactly one PutRequest or DeleteRequest",
+                        ));
+                    }
+                }
+            }
+            request_items.insert(table_name, converted);
+        }
+        Ok(Request::BatchWriteItem(BatchWriteRequest { request_items }))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct TransactGetItemsRequestDto {
+    transact_items: Vec<TransactGetActionDto>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct TransactGetActionDto {
+    get: TransactGetDto,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct TransactGetDto {
+    table_name: String,
+    key: AttributeMap,
+    expression_attribute_names: Option<BTreeMap<String, String>>,
+    projection_expression: Option<String>,
+}
+
+impl TryFrom<TransactGetItemsRequestDto> for Request {
+    type Error = ProtocolError;
+
+    fn try_from(value: TransactGetItemsRequestDto) -> Result<Self, Self::Error> {
+        let mut items = Vec::new();
+        for action in value.transact_items {
+            let projection = match action.get.projection_expression {
+                Some(expression) => Some(parse_projection_expression(
+                    &expression,
+                    action.get.expression_attribute_names.as_ref(),
+                )?),
+                None => None,
+            };
+            items.push(TransactGetItem {
+                table_name: action.get.table_name,
+                key: action.get.key,
+                projection,
+            });
+        }
+        Ok(Request::TransactGetItems(TransactGetRequest { items }))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct TransactWriteItemsRequestDto {
+    transact_items: Vec<TransactWriteActionDto>,
+    client_request_token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct TransactWriteActionDto {
+    put: Option<TransactPutDto>,
+    update: Option<TransactUpdateDto>,
+    delete: Option<TransactDeleteDto>,
+    condition_check: Option<TransactConditionCheckDto>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct TransactPutDto {
+    table_name: String,
+    item: AttributeMap,
+    condition_expression: Option<String>,
+    expression_attribute_names: Option<BTreeMap<String, String>>,
+    expression_attribute_values: Option<AttributeMap>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct TransactUpdateDto {
+    table_name: String,
+    key: AttributeMap,
+    update_expression: String,
+    condition_expression: Option<String>,
+    expression_attribute_names: Option<BTreeMap<String, String>>,
+    expression_attribute_values: Option<AttributeMap>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct TransactDeleteDto {
+    table_name: String,
+    key: AttributeMap,
+    condition_expression: Option<String>,
+    expression_attribute_names: Option<BTreeMap<String, String>>,
+    expression_attribute_values: Option<AttributeMap>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct TransactConditionCheckDto {
+    table_name: String,
+    key: AttributeMap,
+    condition_expression: String,
+    expression_attribute_names: Option<BTreeMap<String, String>>,
+    expression_attribute_values: Option<AttributeMap>,
+}
+
+impl TryFrom<TransactWriteItemsRequestDto> for Request {
+    type Error = ProtocolError;
+
+    fn try_from(value: TransactWriteItemsRequestDto) -> Result<Self, Self::Error> {
+        let mut items = Vec::new();
+        for action in value.transact_items {
+            items.push(transact_write_action(action)?);
+        }
+        Ok(Request::TransactWriteItems(TransactWriteRequest {
+            items,
+            client_request_token: value.client_request_token,
         }))
     }
 }
@@ -716,6 +947,120 @@ fn encode_read_result(result: &ReadResult) -> serde_json::Value {
     serde_json::Value::Object(value)
 }
 
+fn encode_batch_get_result(result: &BatchGetResult) -> serde_json::Value {
+    let mut value = serde_json::Map::new();
+    value.insert("Responses".to_string(), serde_json::json!(result.responses));
+    value.insert(
+        "UnprocessedKeys".to_string(),
+        if result.unprocessed_keys.is_empty() {
+            serde_json::json!({})
+        } else {
+            serde_json::json!(
+                result
+                    .unprocessed_keys
+                    .keys()
+                    .map(|table| { (table.clone(), serde_json::json!({})) })
+                    .collect::<BTreeMap<_, _>>()
+            )
+        },
+    );
+    serde_json::Value::Object(value)
+}
+
+fn encode_batch_write_result(result: &BatchWriteResult) -> serde_json::Value {
+    serde_json::json!({
+        "UnprocessedItems": if result.unprocessed_items.is_empty() {
+            serde_json::json!({})
+        } else {
+            serde_json::json!(result.unprocessed_items.keys().map(|table| {
+                (table.clone(), serde_json::json!([]))
+            }).collect::<BTreeMap<_, _>>())
+        }
+    })
+}
+
+fn encode_transact_get_result(result: &TransactGetResult) -> serde_json::Value {
+    serde_json::json!({
+        "Responses": result.responses.iter().map(|item| {
+            match item {
+                Some(item) => serde_json::json!({ "Item": item }),
+                None => serde_json::json!({}),
+            }
+        }).collect::<Vec<_>>()
+    })
+}
+
+fn transact_write_action(
+    action: TransactWriteActionDto,
+) -> Result<TransactWriteItem, ProtocolError> {
+    let set_count = usize::from(action.put.is_some())
+        + usize::from(action.update.is_some())
+        + usize::from(action.delete.is_some())
+        + usize::from(action.condition_check.is_some());
+    if set_count != 1 {
+        return Err(ProtocolError::new(
+            ErrorKind::ValidationException,
+            "Each TransactWriteItems action must contain exactly one Put, Update, Delete, or ConditionCheck",
+        ));
+    }
+
+    if let Some(put) = action.put {
+        return Ok(TransactWriteItem::Put {
+            table_name: put.table_name,
+            item: put.item,
+            condition: put.condition_expression,
+            expression: expression_context(
+                put.expression_attribute_names,
+                put.expression_attribute_values,
+            ),
+        });
+    }
+    if let Some(update) = action.update {
+        return Ok(TransactWriteItem::Update(UpdateItemRequest {
+            table_name: update.table_name,
+            key: update.key,
+            update_expression: update.update_expression,
+            condition: update.condition_expression,
+            expression: expression_context(
+                update.expression_attribute_names,
+                update.expression_attribute_values,
+            ),
+            return_values: ReturnValues::None,
+        }));
+    }
+    if let Some(delete) = action.delete {
+        return Ok(TransactWriteItem::Delete {
+            table_name: delete.table_name,
+            key: delete.key,
+            condition: delete.condition_expression,
+            expression: expression_context(
+                delete.expression_attribute_names,
+                delete.expression_attribute_values,
+            ),
+        });
+    }
+    let check = action.condition_check.expect("set_count checked");
+    Ok(TransactWriteItem::ConditionCheck {
+        table_name: check.table_name,
+        key: check.key,
+        condition: check.condition_expression,
+        expression: expression_context(
+            check.expression_attribute_names,
+            check.expression_attribute_values,
+        ),
+    })
+}
+
+fn expression_context(
+    names: Option<BTreeMap<String, String>>,
+    values: Option<AttributeMap>,
+) -> ExpressionContext {
+    ExpressionContext {
+        names: names.unwrap_or_default(),
+        values: values.unwrap_or_default(),
+    }
+}
+
 fn parse_key_condition(
     expression: &str,
     values: &AttributeMap,
@@ -749,8 +1094,8 @@ fn parse_key_condition(
     }
 
     let rest = expression
-        .splitn(2, tokens[2])
-        .nth(1)
+        .split_once(tokens[2])
+        .map(|(_, tail)| tail)
         .and_then(|tail| tail.trim_start().strip_prefix("AND"))
         .map(str::trim)
         .ok_or_else(|| {
@@ -926,7 +1271,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::AttributeValue;
+    use crate::{AttributeValue, CancellationReason};
 
     #[test]
     fn decodes_create_table_request() {
@@ -1168,6 +1513,113 @@ mod tests {
     }
 
     #[test]
+    fn decodes_batch_and_transaction_request_dtos() {
+        let decoded = decode_request(
+            &OperationName::BatchGetItem,
+            &json!({
+                "RequestItems": {
+                    "Users": {
+                        "Keys": [{"pk": {"S": "u#1"}}],
+                        "ProjectionExpression": "#pk, name",
+                        "ExpressionAttributeNames": {"#pk": "pk"},
+                        "ConsistentRead": true
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let Request::BatchGetItem(batch) = decoded else {
+            panic!("expected BatchGetItem");
+        };
+        assert_eq!(batch.request_items["Users"].keys.len(), 1);
+        assert!(batch.request_items["Users"].consistent_read);
+        assert_eq!(
+            batch.request_items["Users"].projection,
+            Some(vec!["pk".to_string(), "name".to_string()])
+        );
+
+        let decoded = decode_request(
+            &OperationName::BatchWriteItem,
+            &json!({
+                "RequestItems": {
+                    "Users": [
+                        {"PutRequest": {"Item": {"pk": {"S": "u#1"}}}},
+                        {"DeleteRequest": {"Key": {"pk": {"S": "u#2"}}}}
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let Request::BatchWriteItem(batch) = decoded else {
+            panic!("expected BatchWriteItem");
+        };
+        assert!(matches!(
+            batch.request_items["Users"][0],
+            BatchWriteItem::Put { .. }
+        ));
+        assert!(matches!(
+            batch.request_items["Users"][1],
+            BatchWriteItem::Delete { .. }
+        ));
+
+        let decoded = decode_request(
+            &OperationName::TransactGetItems,
+            &json!({
+                "TransactItems": [{
+                    "Get": {
+                        "TableName": "Users",
+                        "Key": {"pk": {"S": "u#1"}},
+                        "ProjectionExpression": "name"
+                    }
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let Request::TransactGetItems(get) = decoded else {
+            panic!("expected TransactGetItems");
+        };
+        assert_eq!(get.items[0].projection, Some(vec!["name".to_string()]));
+
+        let decoded = decode_request(
+            &OperationName::TransactWriteItems,
+            &json!({
+                "ClientRequestToken": "token-1",
+                "TransactItems": [
+                    {
+                        "Put": {
+                            "TableName": "Users",
+                            "Item": {"pk": {"S": "u#1"}},
+                            "ConditionExpression": "attribute_not_exists(pk)"
+                        }
+                    },
+                    {
+                        "ConditionCheck": {
+                            "TableName": "Users",
+                            "Key": {"pk": {"S": "u#2"}},
+                            "ConditionExpression": "attribute_exists(pk)"
+                        }
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let Request::TransactWriteItems(write) = decoded else {
+            panic!("expected TransactWriteItems");
+        };
+        assert_eq!(write.client_request_token.as_deref(), Some("token-1"));
+        assert_eq!(write.items.len(), 2);
+        assert!(matches!(write.items[0], TransactWriteItem::Put { .. }));
+        assert!(matches!(
+            write.items[1],
+            TransactWriteItem::ConditionCheck { .. }
+        ));
+    }
+
+    #[test]
     fn decodes_query_request_dtos() {
         let decoded = decode_request(
             &OperationName::Query,
@@ -1404,6 +1856,48 @@ mod tests {
     }
 
     #[test]
+    fn encodes_batch_and_transaction_responses() {
+        let item = BTreeMap::from([
+            ("pk".to_string(), AttributeValue::S("u#1".to_string())),
+            ("name".to_string(), AttributeValue::S("Ada".to_string())),
+        ]);
+        let encoded = encode_response(
+            &OperationName::BatchGetItem,
+            &Response::BatchGet(BatchGetResult {
+                responses: BTreeMap::from([("Users".to_string(), vec![item.clone()])]),
+                unprocessed_keys: BTreeMap::new(),
+            }),
+        );
+        assert_eq!(
+            encoded["Responses"]["Users"][0]["name"],
+            json!({"S": "Ada"})
+        );
+        assert_eq!(encoded["UnprocessedKeys"], json!({}));
+
+        let encoded = encode_response(
+            &OperationName::BatchWriteItem,
+            &Response::BatchWrite(BatchWriteResult {
+                unprocessed_items: BTreeMap::new(),
+            }),
+        );
+        assert_eq!(encoded, json!({"UnprocessedItems": {}}));
+
+        let encoded = encode_response(
+            &OperationName::TransactGetItems,
+            &Response::TransactGet(TransactGetResult {
+                responses: vec![Some(item), None],
+            }),
+        );
+        assert_eq!(encoded["Responses"][0]["Item"]["pk"], json!({"S": "u#1"}));
+        assert_eq!(encoded["Responses"][1], json!({}));
+
+        assert_eq!(
+            encode_response(&OperationName::TransactWriteItems, &Response::TransactWrite),
+            json!({})
+        );
+    }
+
+    #[test]
     fn encodes_table_description_response() {
         let mut table = TableDefinition::active(
             "Users",
@@ -1480,5 +1974,20 @@ mod tests {
             })
         );
         assert_eq!(error.status_code(), 400);
+
+        let encoded = ProtocolError::transaction_canceled(vec![
+            CancellationReason::none(),
+            CancellationReason::conditional_check_failed("The conditional request failed"),
+        ])
+        .to_json_value();
+        assert_eq!(
+            encoded["__type"],
+            "com.amazon.coral.service#TransactionCanceledException"
+        );
+        assert_eq!(encoded["CancellationReasons"][0]["Code"], "None");
+        assert_eq!(
+            encoded["CancellationReasons"][1]["Code"],
+            "ConditionalCheckFailed"
+        );
     }
 }

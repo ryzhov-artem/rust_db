@@ -1,6 +1,7 @@
 use rustdb_protocol::{Request, Response};
 use rustdb_storage::Storage;
 
+mod batch;
 mod create_table;
 mod expressions;
 mod item;
@@ -82,6 +83,16 @@ where
                 return_values,
             ),
             Request::UpdateItem(request) => item::execute_update_item(&mut self.storage, request),
+            Request::BatchGetItem(request) => batch::execute_batch_get(&mut self.storage, request),
+            Request::BatchWriteItem(request) => {
+                batch::execute_batch_write(&mut self.storage, request)
+            }
+            Request::TransactGetItems(request) => {
+                batch::execute_transact_get(&mut self.storage, request)
+            }
+            Request::TransactWriteItems(request) => {
+                batch::execute_transact_write(&mut self.storage, request)
+            }
             Request::Scan {
                 table_name,
                 options,
@@ -96,10 +107,11 @@ mod tests {
     use std::collections::BTreeMap;
 
     use rustdb_protocol::{
-        AttributeMap, AttributeValue, ErrorKind, ExpressionContext, IndexKind, IndexProjection,
-        KeyCondition, KeySchema, KeyType, QueryRequest, ReadOptions, Request, Response,
-        ReturnValues, SecondaryIndexDefinition, Select, SortCondition, TableDefinition,
-        UpdateItemRequest,
+        AttributeMap, AttributeValue, BatchGetRequest, BatchGetTableRequest, BatchWriteItem,
+        BatchWriteRequest, ErrorKind, ExpressionContext, IndexKind, IndexProjection, KeyCondition,
+        KeySchema, KeyType, QueryRequest, ReadOptions, Request, Response, ReturnValues,
+        SecondaryIndexDefinition, Select, SortCondition, TableDefinition, TransactGetItem,
+        TransactGetRequest, TransactWriteItem, TransactWriteRequest, UpdateItemRequest,
     };
     use rustdb_storage_memory::MemoryStorage;
 
@@ -743,6 +755,316 @@ mod tests {
         assert_eq!(
             lsi_page.items[0]["pk"],
             AttributeValue::S("user#1".to_string())
+        );
+    }
+
+    #[test]
+    fn batch_get_and_write_project_delete_and_validate_atomically() {
+        let mut engine = test_engine();
+        engine.execute(Request::CreateTable(user_table_without_sort()));
+
+        let mut writes = BTreeMap::new();
+        writes.insert(
+            "Users".to_string(),
+            vec![
+                BatchWriteItem::Put {
+                    item: item([
+                        ("pk", AttributeValue::S("user#1".to_string())),
+                        ("name", AttributeValue::S("Ada".to_string())),
+                        ("hidden", AttributeValue::S("secret".to_string())),
+                    ]),
+                },
+                BatchWriteItem::Put {
+                    item: item([
+                        ("pk", AttributeValue::S("user#2".to_string())),
+                        ("name", AttributeValue::S("Byron".to_string())),
+                    ]),
+                },
+            ],
+        );
+        assert!(matches!(
+            engine.execute(Request::BatchWriteItem(BatchWriteRequest {
+                request_items: writes
+            })),
+            Response::BatchWrite(result) if result.unprocessed_items.is_empty()
+        ));
+
+        let mut reads = BTreeMap::new();
+        reads.insert(
+            "Users".to_string(),
+            BatchGetTableRequest {
+                keys: vec![
+                    item([("pk", AttributeValue::S("user#1".to_string()))]),
+                    item([("pk", AttributeValue::S("user#2".to_string()))]),
+                ],
+                consistent_read: true,
+                projection: Some(vec!["pk".to_string(), "name".to_string()]),
+            },
+        );
+        let Response::BatchGet(result) = engine.execute(Request::BatchGetItem(BatchGetRequest {
+            request_items: reads,
+        })) else {
+            panic!("expected BatchGetItem result");
+        };
+        let users = &result.responses["Users"];
+        assert_eq!(users.len(), 2);
+        assert_eq!(users[0]["name"], AttributeValue::S("Ada".to_string()));
+        assert!(!users[0].contains_key("hidden"));
+        assert!(result.unprocessed_keys.is_empty());
+
+        let mut deletes = BTreeMap::new();
+        deletes.insert(
+            "Users".to_string(),
+            vec![BatchWriteItem::Delete {
+                key: item([("pk", AttributeValue::S("user#2".to_string()))]),
+            }],
+        );
+        assert!(matches!(
+            engine.execute(Request::BatchWriteItem(BatchWriteRequest {
+                request_items: deletes
+            })),
+            Response::BatchWrite(_)
+        ));
+        assert_eq!(
+            engine.execute(Request::GetItem {
+                table_name: "Users".to_string(),
+                key: item([("pk", AttributeValue::S("user#2".to_string()))]),
+            }),
+            Response::Item(None)
+        );
+
+        let mut invalid = BTreeMap::new();
+        invalid.insert(
+            "Users".to_string(),
+            vec![
+                BatchWriteItem::Put {
+                    item: item([("pk", AttributeValue::S("user#3".to_string()))]),
+                },
+                BatchWriteItem::Delete {
+                    key: item([("wrong", AttributeValue::S("user#missing".to_string()))]),
+                },
+            ],
+        );
+        assert!(matches!(
+            engine.execute(Request::BatchWriteItem(BatchWriteRequest {
+                request_items: invalid
+            })),
+            Response::Error(error) if error.kind == ErrorKind::ValidationException
+        ));
+        assert_eq!(
+            engine.execute(Request::GetItem {
+                table_name: "Users".to_string(),
+                key: item([("pk", AttributeValue::S("user#3".to_string()))]),
+            }),
+            Response::Item(None)
+        );
+    }
+
+    #[test]
+    fn batch_and_transaction_limits_return_validation_errors() {
+        let mut engine = test_engine();
+        engine.execute(Request::CreateTable(user_table_without_sort()));
+
+        let mut batch_get = BTreeMap::new();
+        batch_get.insert(
+            "Users".to_string(),
+            BatchGetTableRequest {
+                keys: (0..101)
+                    .map(|index| item([("pk", AttributeValue::S(format!("user#{index}")))]))
+                    .collect(),
+                consistent_read: false,
+                projection: None,
+            },
+        );
+        assert!(matches!(
+            engine.execute(Request::BatchGetItem(BatchGetRequest {
+                request_items: batch_get
+            })),
+            Response::Error(error) if error.kind == ErrorKind::ValidationException
+                && error.message.contains("BatchGetItem")
+        ));
+
+        let mut batch_write = BTreeMap::new();
+        batch_write.insert(
+            "Users".to_string(),
+            (0..26)
+                .map(|index| BatchWriteItem::Put {
+                    item: item([("pk", AttributeValue::S(format!("user#{index}")))]),
+                })
+                .collect(),
+        );
+        assert!(matches!(
+            engine.execute(Request::BatchWriteItem(BatchWriteRequest {
+                request_items: batch_write
+            })),
+            Response::Error(error) if error.kind == ErrorKind::ValidationException
+                && error.message.contains("BatchWriteItem")
+        ));
+
+        assert!(matches!(
+            engine.execute(Request::TransactGetItems(TransactGetRequest {
+                items: (0..101)
+                    .map(|index| TransactGetItem {
+                        table_name: "Users".to_string(),
+                        key: item([("pk", AttributeValue::S(format!("user#{index}")))]),
+                        projection: None,
+                    })
+                    .collect(),
+            })),
+            Response::Error(error) if error.kind == ErrorKind::ValidationException
+                && error.message.contains("TransactGetItems")
+        ));
+
+        assert!(matches!(
+            engine.execute(Request::TransactWriteItems(TransactWriteRequest {
+                items: (0..101)
+                    .map(|index| TransactWriteItem::Put {
+                        table_name: "Users".to_string(),
+                        item: item([("pk", AttributeValue::S(format!("user#{index}")))]),
+                        condition: None,
+                        expression: ExpressionContext::default(),
+                    })
+                    .collect(),
+                client_request_token: None,
+            })),
+            Response::Error(error) if error.kind == ErrorKind::ValidationException
+                && error.message.contains("TransactWriteItems")
+        ));
+    }
+
+    #[test]
+    fn transactions_get_write_and_cancel_without_partial_apply() {
+        let mut engine = test_engine();
+        engine.execute(Request::CreateTable(user_table_without_sort()));
+        engine.execute(put_request(
+            "Users",
+            item([
+                ("pk", AttributeValue::S("user#1".to_string())),
+                ("name", AttributeValue::S("Ada".to_string())),
+                ("visits", AttributeValue::N("1".to_string())),
+            ]),
+        ));
+        engine.execute(put_request(
+            "Users",
+            item([
+                ("pk", AttributeValue::S("user#3".to_string())),
+                ("name", AttributeValue::S("Temp".to_string())),
+            ]),
+        ));
+
+        let Response::TransactGet(read) =
+            engine.execute(Request::TransactGetItems(TransactGetRequest {
+                items: vec![
+                    TransactGetItem {
+                        table_name: "Users".to_string(),
+                        key: item([("pk", AttributeValue::S("user#1".to_string()))]),
+                        projection: Some(vec!["name".to_string()]),
+                    },
+                    TransactGetItem {
+                        table_name: "Users".to_string(),
+                        key: item([("pk", AttributeValue::S("user#missing".to_string()))]),
+                        projection: None,
+                    },
+                ],
+            }))
+        else {
+            panic!("expected TransactGetItems result");
+        };
+        assert_eq!(read.responses.len(), 2);
+        let first = read.responses[0].as_ref().expect("first item exists");
+        assert_eq!(first["name"], AttributeValue::S("Ada".to_string()));
+        assert!(!first.contains_key("pk"));
+        assert!(read.responses[1].is_none());
+
+        let mut update_expression = ExpressionContext::default();
+        update_expression
+            .values
+            .insert(":inc".to_string(), AttributeValue::N("2".to_string()));
+        assert_eq!(
+            engine.execute(Request::TransactWriteItems(TransactWriteRequest {
+                items: vec![
+                    TransactWriteItem::Update(UpdateItemRequest {
+                        table_name: "Users".to_string(),
+                        key: item([("pk", AttributeValue::S("user#1".to_string()))]),
+                        update_expression: "SET visits = visits + :inc".to_string(),
+                        condition: None,
+                        expression: update_expression,
+                        return_values: ReturnValues::None,
+                    }),
+                    TransactWriteItem::Put {
+                        table_name: "Users".to_string(),
+                        item: item([
+                            ("pk", AttributeValue::S("user#2".to_string())),
+                            ("name", AttributeValue::S("Byron".to_string())),
+                        ]),
+                        condition: Some("attribute_not_exists(pk)".to_string()),
+                        expression: ExpressionContext::default(),
+                    },
+                    TransactWriteItem::Delete {
+                        table_name: "Users".to_string(),
+                        key: item([("pk", AttributeValue::S("user#3".to_string()))]),
+                        condition: Some("attribute_exists(pk)".to_string()),
+                        expression: ExpressionContext::default(),
+                    },
+                ],
+                client_request_token: None,
+            })),
+            Response::TransactWrite
+        );
+        let Response::Item(Some(user1)) = engine.execute(Request::GetItem {
+            table_name: "Users".to_string(),
+            key: item([("pk", AttributeValue::S("user#1".to_string()))]),
+        }) else {
+            panic!("expected updated user#1");
+        };
+        assert_eq!(user1["visits"], AttributeValue::N("3".to_string()));
+        assert!(matches!(
+            engine.execute(Request::GetItem {
+                table_name: "Users".to_string(),
+                key: item([("pk", AttributeValue::S("user#2".to_string()))]),
+            }),
+            Response::Item(Some(_))
+        ));
+        assert_eq!(
+            engine.execute(Request::GetItem {
+                table_name: "Users".to_string(),
+                key: item([("pk", AttributeValue::S("user#3".to_string()))]),
+            }),
+            Response::Item(None)
+        );
+
+        let Response::Error(error) =
+            engine.execute(Request::TransactWriteItems(TransactWriteRequest {
+                items: vec![
+                    TransactWriteItem::Put {
+                        table_name: "Users".to_string(),
+                        item: item([("pk", AttributeValue::S("user#4".to_string()))]),
+                        condition: None,
+                        expression: ExpressionContext::default(),
+                    },
+                    TransactWriteItem::ConditionCheck {
+                        table_name: "Users".to_string(),
+                        key: item([("pk", AttributeValue::S("user#1".to_string()))]),
+                        condition: "attribute_not_exists(pk)".to_string(),
+                        expression: ExpressionContext::default(),
+                    },
+                ],
+                client_request_token: Some("token-1".to_string()),
+            }))
+        else {
+            panic!("expected transaction cancellation");
+        };
+        assert_eq!(error.kind, ErrorKind::TransactionCanceledException);
+        let reasons = error.cancellation_reasons.expect("cancellation reasons");
+        assert_eq!(reasons.len(), 2);
+        assert_eq!(reasons[0].code, "None");
+        assert_eq!(reasons[1].code, "ConditionalCheckFailed");
+        assert_eq!(
+            engine.execute(Request::GetItem {
+                table_name: "Users".to_string(),
+                key: item([("pk", AttributeValue::S("user#4".to_string()))]),
+            }),
+            Response::Item(None)
         );
     }
 

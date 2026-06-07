@@ -1184,6 +1184,13 @@ fn compare_attr(left: &AttributeValue, right: &AttributeValue) -> Option<Orderin
     }
 }
 
+fn validation_error<T>(message: impl Into<String>) -> Result<T, ProtocolError> {
+    Err(ProtocolError::new(
+        ErrorKind::ValidationException,
+        message.into(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1387,11 +1394,4 @@ mod tests {
             .map(|(name, value)| (name.to_string(), value))
             .collect()
     }
-}
-
-fn validation_error<T>(message: impl Into<String>) -> Result<T, ProtocolError> {
-    Err(ProtocolError::new(
-        ErrorKind::ValidationException,
-        message.into(),
-    ))
 }
