@@ -3,6 +3,7 @@ members = [
     "crates/protocol",
     "crates/storage",
     "crates/storage-memory",
+    "crates/storage-sqlite",
     "crates/engine",
     "crates/http",
     "crates/server",
@@ -13,4 +14,3 @@ resolver = "2"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.85"
-

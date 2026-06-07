@@ -1,3 +1,6 @@
+use std::error::Error;
+use std::fmt;
+
 use crate::AttributeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,3 +133,11 @@ impl ProtocolError {
         self.to_json_value().to_string()
     }
 }
+
+impl fmt::Display for ProtocolError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}: {}", self.kind.aws_name(), self.message)
+    }
+}
+
+impl Error for ProtocolError {}

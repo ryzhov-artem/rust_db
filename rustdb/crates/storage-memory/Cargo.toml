@@ -9,3 +9,5 @@ rust-version.workspace = true
 rustdb-protocol = { path = "../protocol" }
 rustdb-storage = { path = "../storage" }
 
+[dev-dependencies]
+rustdb-storage = { path = "../storage", features = ["test-support"] }

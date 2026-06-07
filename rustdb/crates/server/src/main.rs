@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use rustdb_engine::Engine;
 use rustdb_http::{CompatMode, HttpConfig, local_addr, serve};
 use rustdb_storage_memory::MemoryStorage;
+use rustdb_storage_sqlite::SqliteStorage;
 use tokio::net::TcpListener;
 
 #[tokio::main]
@@ -26,15 +27,26 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let listener = TcpListener::bind(addr).await?;
     let actual_addr = listener.local_addr()?;
     let config = HttpConfig { compat: cli.compat };
-    let engine = Engine::new(MemoryStorage::new());
 
-    tracing::info!(
-        %actual_addr,
-        compat = ?cli.compat,
-        "rustdb-server listening"
-    );
+    if let Some(db_path) = cli.db_path {
+        let engine = Engine::new(SqliteStorage::open(&db_path)?);
+        tracing::info!(
+            %actual_addr,
+            compat = ?cli.compat,
+            db_path,
+            "rustdb-server listening with sqlite storage"
+        );
+        serve(listener, engine, config).await?;
+    } else {
+        let engine = Engine::new(MemoryStorage::new());
+        tracing::info!(
+            %actual_addr,
+            compat = ?cli.compat,
+            "rustdb-server listening with memory storage"
+        );
+        serve(listener, engine, config).await?;
+    }
 
-    serve(listener, engine, config).await?;
     Ok(())
 }
 
@@ -43,6 +55,7 @@ struct Cli {
     host: String,
     port: u16,
     compat: CompatMode,
+    db_path: Option<String>,
 }
 
 impl Cli {
@@ -82,6 +95,12 @@ impl Cli {
                     cli.compat = CompatMode::from_name(&value)
                         .ok_or_else(|| format!("Invalid --compat value {value:?}\n{}", usage()))?;
                 }
+                "--db-path" => {
+                    cli.db_path = Some(
+                        args.next()
+                            .ok_or_else(|| format!("--db-path requires a value\n{}", usage()))?,
+                    );
+                }
                 "--help" | "-h" => return Err(usage().to_string()),
                 other => return Err(format!("Unknown argument: {other}\n{}", usage())),
             }
@@ -97,12 +116,13 @@ impl Default for Cli {
             host: "127.0.0.1".to_string(),
             port: 8002,
             compat: CompatMode::AwsSdk,
+            db_path: None,
         }
     }
 }
 
 fn usage() -> &'static str {
-    "usage: rustdb-server serve --host 127.0.0.1 --port 8002 [--compat aws-sdk|fast-tests]"
+    "usage: rustdb-server serve --host 127.0.0.1 --port 8002 [--compat aws-sdk|fast-tests] [--db-path data.sqlite]"
 }
 
 #[cfg(test)]
@@ -119,6 +139,8 @@ mod tests {
             "8002".to_string(),
             "--compat".to_string(),
             "fast-tests".to_string(),
+            "--db-path".to_string(),
+            "data.sqlite".to_string(),
         ])
         .unwrap();
 
@@ -128,6 +150,7 @@ mod tests {
                 host: "127.0.0.1".to_string(),
                 port: 8002,
                 compat: CompatMode::FastTests,
+                db_path: Some("data.sqlite".to_string()),
             }
         );
     }
@@ -140,6 +163,7 @@ mod tests {
                 host: "127.0.0.1".to_string(),
                 port: 8002,
                 compat: CompatMode::AwsSdk,
+                db_path: None,
             }
         );
     }

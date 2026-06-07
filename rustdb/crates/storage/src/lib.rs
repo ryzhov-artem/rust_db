@@ -1,5 +1,8 @@
 use rustdb_protocol::{AttributeMap, AttributeValue, Key, ProtocolError, TableDefinition};
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
+
 pub type StorageResult<T> = Result<OperationResult<T>, ProtocolError>;
 
 #[derive(Debug, Clone, PartialEq)]

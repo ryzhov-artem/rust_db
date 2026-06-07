@@ -602,3 +602,14 @@ impl PartialOrd for CanonicalNumber {
         Some(self.cmp(other))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn storage_trait_contract() {
+        let mut storage = MemoryStorage::new();
+        rustdb_storage::test_support::run_storage_contract(&mut storage);
+    }
+}

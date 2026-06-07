@@ -9,6 +9,7 @@ rust-version.workspace = true
 rustdb-engine = { path = "../engine" }
 rustdb-http = { path = "../http" }
 rustdb-storage-memory = { path = "../storage-memory" }
+rustdb-storage-sqlite = { path = "../storage-sqlite" }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing = "0.1"
 tracing-subscriber = "0.3"

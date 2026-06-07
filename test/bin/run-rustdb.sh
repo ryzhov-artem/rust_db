@@ -12,6 +12,9 @@ ARGS=(serve --host "$HOST" --port "$PORT")
 if [[ -n "$COMPAT" ]]; then
   ARGS+=(--compat "$COMPAT")
 fi
+if [[ -n "${DB_PATH:-}" ]]; then
+  ARGS+=(--db-path "$DB_PATH")
+fi
 
 cd "$RUSTDB_DIR"
 exec cargo run -p rustdb-server -- "${ARGS[@]}"
