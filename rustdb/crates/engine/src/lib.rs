@@ -1,4 +1,7 @@
-use rustdb_protocol::{Request, Response};
+use rustdb_protocol::{
+    AttributeMap, Key, ProtocolError, Request, Response, ReturnValues, TableDefinition,
+    UpdateItemRequest,
+};
 use rustdb_storage::Storage;
 
 mod batch;
@@ -8,11 +11,16 @@ mod item;
 mod query;
 mod read;
 mod scan;
+mod streams;
+mod ttl;
+mod utilities;
 mod validation;
 
 #[derive(Debug)]
 pub struct Engine<S> {
     storage: S,
+    streams: streams::StreamState,
+    ttl: ttl::TtlState,
 }
 
 impl<S> Engine<S>
@@ -20,7 +28,11 @@ where
     S: Storage,
 {
     pub fn new(storage: S) -> Self {
-        Self { storage }
+        Self {
+            storage,
+            streams: streams::StreamState::default(),
+            ttl: ttl::TtlState::default(),
+        }
     }
 
     pub fn storage(&self) -> &S {
@@ -29,6 +41,11 @@ where
 
     pub fn storage_mut(&mut self) -> &mut S {
         &mut self.storage
+    }
+
+    pub fn sweep_ttl(&mut self, now_epoch_seconds: i64) -> Result<usize, ProtocolError> {
+        self.ttl
+            .sweep(&mut self.storage, &mut self.streams, now_epoch_seconds)
     }
 
     pub fn execute(&mut self, request: Request) -> Response {
@@ -57,8 +74,7 @@ where
                 condition,
                 expression,
                 return_values,
-            } => item::execute_put_item(
-                &mut self.storage,
+            } => self.execute_put_item_recorded(
                 table_name,
                 item,
                 condition,
@@ -74,15 +90,14 @@ where
                 condition,
                 expression,
                 return_values,
-            } => item::execute_delete_item(
-                &mut self.storage,
+            } => self.execute_delete_item_recorded(
                 table_name,
                 key,
                 condition,
                 expression,
                 return_values,
             ),
-            Request::UpdateItem(request) => item::execute_update_item(&mut self.storage, request),
+            Request::UpdateItem(request) => self.execute_update_item_recorded(request),
             Request::BatchGetItem(request) => batch::execute_batch_get(&mut self.storage, request),
             Request::BatchWriteItem(request) => {
                 batch::execute_batch_write(&mut self.storage, request)
@@ -93,11 +108,208 @@ where
             Request::TransactWriteItems(request) => {
                 batch::execute_transact_write(&mut self.storage, request)
             }
+            Request::ListStreams { table_name } => self
+                .streams
+                .list(&self.storage, table_name)
+                .unwrap_or_else(Response::Error),
+            Request::DescribeStream { stream_arn } => self
+                .streams
+                .describe(&self.storage, stream_arn)
+                .unwrap_or_else(Response::Error),
+            Request::GetShardIterator(request) => self
+                .streams
+                .shard_iterator(&self.storage, request)
+                .unwrap_or_else(Response::Error),
+            Request::GetRecords {
+                shard_iterator,
+                limit,
+            } => self
+                .streams
+                .records(shard_iterator, limit)
+                .unwrap_or_else(Response::Error),
+            Request::UpdateTimeToLive(request) => self
+                .ttl
+                .update(&self.storage, request)
+                .unwrap_or_else(Response::Error),
+            Request::DescribeTimeToLive { table_name } => self
+                .ttl
+                .describe(&self.storage, table_name)
+                .unwrap_or_else(Response::Error),
+            Request::SweepTimeToLive { now_epoch_seconds } => self
+                .sweep_ttl(now_epoch_seconds)
+                .map(|count| {
+                    Response::Utility(rustdb_protocol::UtilityResult {
+                        status: "OK".to_string(),
+                        affected_count: Some(count),
+                        path: None,
+                    })
+                })
+                .unwrap_or_else(Response::Error),
+            Request::ResetDatabase => {
+                utilities::reset_database(&mut self.storage, &mut self.streams, &mut self.ttl)
+                    .unwrap_or_else(Response::Error)
+            }
+            Request::SnapshotDatabase { path } => {
+                utilities::snapshot_database(&self.storage, path).unwrap_or_else(Response::Error)
+            }
+            Request::RestoreSnapshot { path } => utilities::restore_snapshot(
+                &mut self.storage,
+                &mut self.streams,
+                &mut self.ttl,
+                path,
+            )
+            .unwrap_or_else(Response::Error),
+            Request::SeedTable { table_name, items } => {
+                utilities::seed_table(&mut self.storage, &mut self.streams, table_name, items)
+                    .unwrap_or_else(Response::Error)
+            }
             Request::Scan {
                 table_name,
                 options,
             } => scan::execute_scan(&mut self.storage, table_name, options),
             Request::Query(query) => query::execute_query(&mut self.storage, query),
+        }
+    }
+
+    fn execute_put_item_recorded(
+        &mut self,
+        table_name: String,
+        item: AttributeMap,
+        condition: Option<String>,
+        expression: rustdb_protocol::ExpressionContext,
+        return_values: ReturnValues,
+    ) -> Response {
+        let context = match self.put_context(&table_name, item.clone(), &return_values) {
+            Ok(context) => context,
+            Err(error) => return Response::Error(error),
+        };
+        let response = item::execute_put_item(
+            &mut self.storage,
+            table_name.clone(),
+            item,
+            condition,
+            expression,
+            return_values,
+        );
+        if !matches!(response, Response::Error(_)) {
+            let new_image = Some(context.item.clone());
+            self.record_change(context, new_image);
+        }
+        response
+    }
+
+    fn execute_delete_item_recorded(
+        &mut self,
+        table_name: String,
+        key: AttributeMap,
+        condition: Option<String>,
+        expression: rustdb_protocol::ExpressionContext,
+        return_values: ReturnValues,
+    ) -> Response {
+        let context = match self.key_context(&table_name, &key, &return_values) {
+            Ok(context) => context,
+            Err(error) => return Response::Error(error),
+        };
+        let response = item::execute_delete_item(
+            &mut self.storage,
+            table_name,
+            key,
+            condition,
+            expression,
+            return_values,
+        );
+        if !matches!(response, Response::Error(_)) {
+            self.record_change(context, None);
+        }
+        response
+    }
+
+    fn execute_update_item_recorded(&mut self, request: UpdateItemRequest) -> Response {
+        let context = match self.key_context(&request.table_name, &request.key, &ReturnValues::None)
+        {
+            Ok(context) => context,
+            Err(error) => return Response::Error(error),
+        };
+        let table_name = request.table_name.clone();
+        let key = context.key.clone();
+        let response = item::execute_update_item(&mut self.storage, request);
+        if !matches!(response, Response::Error(_)) {
+            let new_image = self
+                .storage
+                .get_item(&table_name, &key)
+                .map(|result| result.output)
+                .unwrap_or(None);
+            self.record_change(context, new_image);
+        }
+        response
+    }
+
+    fn put_context(
+        &self,
+        table_name: &str,
+        item: AttributeMap,
+        return_values: &ReturnValues,
+    ) -> Result<ChangeContext, ProtocolError> {
+        validate_put_delete_return_values(return_values)?;
+        let definition = self.storage.table_metadata(table_name)?.output;
+        let (key, item) = validation::validate_put_item(&definition, item)?;
+        let old_image = self.storage.get_item(table_name, &key)?.output;
+        Ok(ChangeContext {
+            table_name: table_name.to_string(),
+            definition,
+            key,
+            item,
+            old_image,
+        })
+    }
+
+    fn key_context(
+        &self,
+        table_name: &str,
+        key: &AttributeMap,
+        return_values: &ReturnValues,
+    ) -> Result<ChangeContext, ProtocolError> {
+        validate_put_delete_return_values(return_values)?;
+        let definition = self.storage.table_metadata(table_name)?.output;
+        let key = validation::validate_key_map(&definition, key)?;
+        let old_image = self.storage.get_item(table_name, &key)?.output;
+        Ok(ChangeContext {
+            table_name: table_name.to_string(),
+            definition,
+            key,
+            item: AttributeMap::new(),
+            old_image,
+        })
+    }
+
+    fn record_change(&mut self, context: ChangeContext, new_image: Option<AttributeMap>) {
+        self.streams.record_change(
+            &context.table_name,
+            &context.definition,
+            &context.key,
+            context.old_image,
+            new_image,
+        );
+    }
+}
+
+#[derive(Debug)]
+struct ChangeContext {
+    table_name: String,
+    definition: TableDefinition,
+    key: Key,
+    item: AttributeMap,
+    old_image: Option<AttributeMap>,
+}
+
+fn validate_put_delete_return_values(return_values: &ReturnValues) -> Result<(), ProtocolError> {
+    match return_values {
+        ReturnValues::None | ReturnValues::AllOld => Ok(()),
+        ReturnValues::AllNew | ReturnValues::UpdatedOld | ReturnValues::UpdatedNew => {
+            Err(ProtocolError::new(
+                rustdb_protocol::ErrorKind::ValidationException,
+                "ReturnValues for PutItem and DeleteItem must be NONE or ALL_OLD",
+            ))
         }
     }
 }
@@ -108,10 +320,11 @@ mod tests {
 
     use rustdb_protocol::{
         AttributeMap, AttributeValue, BatchGetRequest, BatchGetTableRequest, BatchWriteItem,
-        BatchWriteRequest, ErrorKind, ExpressionContext, IndexKind, IndexProjection, KeyCondition,
-        KeySchema, KeyType, QueryRequest, ReadOptions, Request, Response, ReturnValues,
-        SecondaryIndexDefinition, Select, SortCondition, TableDefinition, TransactGetItem,
-        TransactGetRequest, TransactWriteItem, TransactWriteRequest, UpdateItemRequest,
+        BatchWriteRequest, ErrorKind, ExpressionContext, GetShardIteratorRequest, IndexKind,
+        IndexProjection, KeyCondition, KeySchema, KeyType, QueryRequest, ReadOptions, Request,
+        Response, ReturnValues, SecondaryIndexDefinition, Select, ShardIteratorType, SortCondition,
+        StreamEventName, TableDefinition, TimeToLiveStatus, TransactGetItem, TransactGetRequest,
+        TransactWriteItem, TransactWriteRequest, UpdateItemRequest, UpdateTimeToLiveRequest,
     };
     use rustdb_storage_memory::MemoryStorage;
 
@@ -1065,6 +1278,178 @@ mod tests {
                 key: item([("pk", AttributeValue::S("user#4".to_string()))]),
             }),
             Response::Item(None)
+        );
+    }
+
+    #[test]
+    fn streams_record_put_update_delete_side_effects() {
+        let mut engine = test_engine();
+        engine.execute(Request::CreateTable(user_table_without_sort()));
+
+        engine.execute(put_request(
+            "Users",
+            item([
+                ("pk", AttributeValue::S("user#1".to_string())),
+                ("name", AttributeValue::S("Ada".to_string())),
+            ]),
+        ));
+        let mut expression = ExpressionContext::default();
+        expression
+            .values
+            .insert(":visits".to_string(), AttributeValue::N("1".to_string()));
+        engine.execute(Request::UpdateItem(UpdateItemRequest {
+            table_name: "Users".to_string(),
+            key: item([("pk", AttributeValue::S("user#1".to_string()))]),
+            update_expression: "SET visits = :visits".to_string(),
+            condition: None,
+            expression,
+            return_values: ReturnValues::None,
+        }));
+        engine.execute(delete_request(
+            "Users",
+            item([("pk", AttributeValue::S("user#1".to_string()))]),
+        ));
+
+        let Response::StreamList(streams) = engine.execute(Request::ListStreams {
+            table_name: Some("Users".to_string()),
+        }) else {
+            panic!("expected stream list");
+        };
+        assert_eq!(streams.len(), 1);
+        let stream_arn = streams[0].stream_arn.clone();
+
+        let Response::StreamDescription(description) = engine.execute(Request::DescribeStream {
+            stream_arn: stream_arn.clone(),
+        }) else {
+            panic!("expected stream description");
+        };
+        assert_eq!(description.table_name, "Users");
+        assert_eq!(description.shards[0].shard_id, "shard-000000000000");
+
+        let Response::ShardIterator(iterator) =
+            engine.execute(Request::GetShardIterator(GetShardIteratorRequest {
+                stream_arn,
+                shard_id: "shard-000000000000".to_string(),
+                shard_iterator_type: ShardIteratorType::TrimHorizon,
+                sequence_number: None,
+            }))
+        else {
+            panic!("expected shard iterator");
+        };
+
+        let Response::StreamRecords(result) = engine.execute(Request::GetRecords {
+            shard_iterator: iterator,
+            limit: Some(10),
+        }) else {
+            panic!("expected stream records");
+        };
+        assert_eq!(result.records.len(), 3);
+        assert_eq!(result.records[0].event_name, StreamEventName::Insert);
+        assert_eq!(
+            result.records[0].new_image.as_ref().unwrap()["name"],
+            AttributeValue::S("Ada".to_string())
+        );
+        assert_eq!(result.records[1].event_name, StreamEventName::Modify);
+        assert_eq!(
+            result.records[1].old_image.as_ref().unwrap()["name"],
+            AttributeValue::S("Ada".to_string())
+        );
+        assert_eq!(
+            result.records[1].new_image.as_ref().unwrap()["visits"],
+            AttributeValue::N("1".to_string())
+        );
+        assert_eq!(result.records[2].event_name, StreamEventName::Remove);
+        assert!(result.records[2].new_image.is_none());
+    }
+
+    #[test]
+    fn ttl_status_and_deterministic_sweep_delete_expired_items() {
+        let mut engine = test_engine();
+        engine.execute(Request::CreateTable(user_table_without_sort()));
+        assert!(matches!(
+            engine.execute(Request::DescribeTimeToLive {
+                table_name: "Users".to_string()
+            }),
+            Response::TimeToLiveDescription(description)
+                if description.status == TimeToLiveStatus::Disabled
+        ));
+
+        assert!(matches!(
+            engine.execute(Request::UpdateTimeToLive(UpdateTimeToLiveRequest {
+                table_name: "Users".to_string(),
+                attribute_name: "expires_at".to_string(),
+                enabled: true,
+            })),
+            Response::TimeToLiveDescription(description)
+                if description.status == TimeToLiveStatus::Enabled
+                    && description.attribute_name == Some("expires_at".to_string())
+        ));
+        engine.execute(put_request(
+            "Users",
+            item([
+                ("pk", AttributeValue::S("expired".to_string())),
+                ("expires_at", AttributeValue::N("10".to_string())),
+            ]),
+        ));
+        engine.execute(put_request(
+            "Users",
+            item([
+                ("pk", AttributeValue::S("fresh".to_string())),
+                ("expires_at", AttributeValue::N("100".to_string())),
+            ]),
+        ));
+
+        assert_eq!(engine.sweep_ttl(50).unwrap(), 1);
+        assert_eq!(
+            engine.execute(Request::GetItem {
+                table_name: "Users".to_string(),
+                key: item([("pk", AttributeValue::S("expired".to_string()))]),
+            }),
+            Response::Item(None)
+        );
+        assert!(matches!(
+            engine.execute(Request::GetItem {
+                table_name: "Users".to_string(),
+                key: item([("pk", AttributeValue::S("fresh".to_string()))]),
+            }),
+            Response::Item(Some(_))
+        ));
+    }
+
+    #[test]
+    fn seed_and_reset_database_support_fixture_workflows() {
+        let mut engine = test_engine();
+        engine.execute(Request::CreateTable(user_table_without_sort()));
+
+        assert!(matches!(
+            engine.execute(Request::SeedTable {
+                table_name: "Users".to_string(),
+                items: vec![
+                    item([("pk", AttributeValue::S("user#1".to_string()))]),
+                    item([("pk", AttributeValue::S("user#2".to_string()))]),
+                ],
+            }),
+            Response::Utility(result) if result.affected_count == Some(2)
+        ));
+        assert!(matches!(
+            engine.execute(Request::Scan {
+                table_name: "Users".to_string(),
+                options: ReadOptions::default(),
+            }),
+            Response::Read(result) if result.count == 2
+        ));
+
+        assert!(matches!(
+            engine.execute(Request::ResetDatabase),
+            Response::Utility(result) if result.status == "OK"
+        ));
+        assert_eq!(
+            engine.execute(Request::ListTables),
+            Response::TableNames(vec![])
+        );
+        assert_eq!(
+            engine.execute(Request::ListStreams { table_name: None }),
+            Response::StreamList(vec![])
         );
     }
 

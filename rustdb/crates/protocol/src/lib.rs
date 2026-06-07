@@ -10,10 +10,13 @@ pub use dto::{decode_request, encode_response};
 pub use error::{CancellationReason, ErrorKind, ProtocolError};
 pub use operation::{
     BatchGetRequest, BatchGetResult, BatchGetTableRequest, BatchWriteItem, BatchWriteRequest,
-    BatchWriteResult, ExpressionContext, KeyCondition, OperationName, QueryRequest, ReadOptions,
-    ReadResult, Request, Response, ReturnValues, Select, SortCondition, Target, TransactGetItem,
-    TransactGetRequest, TransactGetResult, TransactWriteItem, TransactWriteRequest,
-    UpdateItemRequest,
+    BatchWriteResult, ExpressionContext, GetShardIteratorRequest, KeyCondition, OperationName,
+    QueryRequest, ReadOptions, ReadResult, Request, Response, ReturnValues, Select,
+    ShardDescription, ShardIteratorType, SortCondition, StreamDescription, StreamEventName,
+    StreamRecord, StreamRecordsResult, StreamStatus, StreamSummary, StreamViewType, Target,
+    TimeToLiveDescription, TimeToLiveStatus, TransactGetItem, TransactGetRequest,
+    TransactGetResult, TransactWriteItem, TransactWriteRequest, UpdateItemRequest,
+    UpdateTimeToLiveRequest, UtilityResult,
 };
 pub use table::{
     IndexKind, IndexProjection, KeySchema, KeyType, SecondaryIndexDefinition, TableDefinition,

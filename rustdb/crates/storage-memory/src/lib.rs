@@ -206,6 +206,11 @@ impl Storage for MemoryStorage {
             limit,
         )))
     }
+
+    fn reset_storage(&mut self) -> StorageResult<()> {
+        self.tables.clear();
+        Ok(OperationResult::new(()))
+    }
 }
 
 fn add_index_entries(

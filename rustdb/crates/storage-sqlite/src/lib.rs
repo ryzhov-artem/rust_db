@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use rustdb_protocol::{
@@ -12,6 +12,7 @@ const SCHEMA_VERSION: &str = "1";
 
 pub struct SqliteStorage {
     conn: Connection,
+    path: Option<PathBuf>,
 }
 
 impl SqliteStorage {
@@ -24,12 +25,12 @@ impl SqliteStorage {
             std::fs::create_dir_all(parent).map_err(io_error)?;
         }
         let conn = Connection::open(path).map_err(sqlite_error)?;
-        Self::from_connection(conn)
+        Self::from_connection(conn, Some(path.to_path_buf()))
     }
 
     pub fn in_memory() -> Result<Self, ProtocolError> {
         let conn = Connection::open_in_memory().map_err(sqlite_error)?;
-        Self::from_connection(conn)
+        Self::from_connection(conn, None)
     }
 
     pub fn reset(&mut self) -> Result<(), ProtocolError> {
@@ -67,27 +68,27 @@ impl SqliteStorage {
         Ok(())
     }
 
-    fn from_connection(conn: Connection) -> Result<Self, ProtocolError> {
-        conn.execute_batch(
-            "PRAGMA foreign_keys = ON;
-             CREATE TABLE IF NOT EXISTS _config(
-                 key TEXT PRIMARY KEY,
-                 value TEXT NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS _tables(
-                 table_name TEXT PRIMARY KEY,
-                 metadata_json TEXT NOT NULL
-             );",
-        )
-        .map_err(sqlite_error)?;
-        conn.execute(
-            "INSERT INTO _config(key, value)
-             VALUES('schema_version', ?1)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![SCHEMA_VERSION],
-        )
-        .map_err(sqlite_error)?;
-        Ok(Self { conn })
+    pub fn restore_from_path(&mut self, path: impl AsRef<Path>) -> Result<(), ProtocolError> {
+        let db_path = self.path.clone().ok_or_else(|| {
+            ProtocolError::new(
+                ErrorKind::ValidationException,
+                "RestoreSnapshot requires a file-backed SQLite database",
+            )
+        })?;
+        let snapshot_path = path.as_ref();
+        let placeholder = Connection::open_in_memory().map_err(sqlite_error)?;
+        let old = std::mem::replace(&mut self.conn, placeholder);
+        drop(old);
+        std::fs::copy(snapshot_path, &db_path).map_err(io_error)?;
+        let conn = Connection::open(&db_path).map_err(sqlite_error)?;
+        initialize_connection(&conn)?;
+        self.conn = conn;
+        Ok(())
+    }
+
+    fn from_connection(conn: Connection, path: Option<PathBuf>) -> Result<Self, ProtocolError> {
+        initialize_connection(&conn)?;
+        Ok(Self { conn, path })
     }
 
     fn table_definitions(&self) -> Result<Vec<TableDefinition>, ProtocolError> {
@@ -104,6 +105,29 @@ impl SqliteStorage {
         }
         Ok(definitions)
     }
+}
+
+fn initialize_connection(conn: &Connection) -> Result<(), ProtocolError> {
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON;
+             CREATE TABLE IF NOT EXISTS _config(
+                 key TEXT PRIMARY KEY,
+                 value TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS _tables(
+                 table_name TEXT PRIMARY KEY,
+                 metadata_json TEXT NOT NULL
+             );",
+    )
+    .map_err(sqlite_error)?;
+    conn.execute(
+        "INSERT INTO _config(key, value)
+             VALUES('schema_version', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![SCHEMA_VERSION],
+    )
+    .map_err(sqlite_error)?;
+    Ok(())
 }
 
 impl Storage for SqliteStorage {
@@ -324,6 +348,21 @@ impl Storage for SqliteStorage {
             start.as_ref(),
             limit,
         )))
+    }
+
+    fn reset_storage(&mut self) -> StorageResult<()> {
+        self.reset()?;
+        Ok(OperationResult::new(()))
+    }
+
+    fn snapshot_storage(&self, path: &Path) -> StorageResult<()> {
+        self.snapshot_to_path(path)?;
+        Ok(OperationResult::new(()))
+    }
+
+    fn restore_storage(&mut self, path: &Path) -> StorageResult<()> {
+        self.restore_from_path(path)?;
+        Ok(OperationResult::new(()))
     }
 }
 
@@ -1074,6 +1113,19 @@ mod tests {
         storage.reset().unwrap();
         assert_eq!(storage.list_tables().unwrap().output, Vec::<String>::new());
         assert!(storage.table_metadata("Users").is_err());
+
+        storage.restore_from_path(&snapshot).unwrap();
+        assert!(storage.table_metadata("Users").is_ok());
+        assert!(
+            storage
+                .get_item(
+                    "Users",
+                    &Key::new(AttributeValue::S("user#1".to_string()), None)
+                )
+                .unwrap()
+                .output
+                .is_some()
+        );
 
         let _ = std::fs::remove_file(source);
         let _ = std::fs::remove_file(snapshot);

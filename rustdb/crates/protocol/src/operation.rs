@@ -50,6 +50,17 @@ pub enum OperationName {
     BatchWriteItem,
     TransactGetItems,
     TransactWriteItems,
+    ListStreams,
+    DescribeStream,
+    GetShardIterator,
+    GetRecords,
+    UpdateTimeToLive,
+    DescribeTimeToLive,
+    SweepTimeToLive,
+    ResetDatabase,
+    SnapshotDatabase,
+    RestoreSnapshot,
+    SeedTable,
     ExecuteStatement,
     Unknown(String),
 }
@@ -71,6 +82,17 @@ impl OperationName {
             "BatchWriteItem" => Self::BatchWriteItem,
             "TransactGetItems" => Self::TransactGetItems,
             "TransactWriteItems" => Self::TransactWriteItems,
+            "ListStreams" => Self::ListStreams,
+            "DescribeStream" => Self::DescribeStream,
+            "GetShardIterator" => Self::GetShardIterator,
+            "GetRecords" => Self::GetRecords,
+            "UpdateTimeToLive" => Self::UpdateTimeToLive,
+            "DescribeTimeToLive" => Self::DescribeTimeToLive,
+            "SweepTimeToLive" => Self::SweepTimeToLive,
+            "ResetDatabase" => Self::ResetDatabase,
+            "SnapshotDatabase" => Self::SnapshotDatabase,
+            "RestoreSnapshot" => Self::RestoreSnapshot,
+            "SeedTable" => Self::SeedTable,
             "ExecuteStatement" => Self::ExecuteStatement,
             other => Self::Unknown(other.to_string()),
         }
@@ -110,6 +132,35 @@ pub enum Request {
     BatchWriteItem(BatchWriteRequest),
     TransactGetItems(TransactGetRequest),
     TransactWriteItems(TransactWriteRequest),
+    ListStreams {
+        table_name: Option<String>,
+    },
+    DescribeStream {
+        stream_arn: String,
+    },
+    GetShardIterator(GetShardIteratorRequest),
+    GetRecords {
+        shard_iterator: String,
+        limit: Option<usize>,
+    },
+    UpdateTimeToLive(UpdateTimeToLiveRequest),
+    DescribeTimeToLive {
+        table_name: String,
+    },
+    SweepTimeToLive {
+        now_epoch_seconds: i64,
+    },
+    ResetDatabase,
+    SnapshotDatabase {
+        path: String,
+    },
+    RestoreSnapshot {
+        path: String,
+    },
+    SeedTable {
+        table_name: String,
+        items: Vec<AttributeMap>,
+    },
     Scan {
         table_name: String,
         options: ReadOptions,
@@ -129,8 +180,117 @@ pub enum Response {
     BatchWrite(BatchWriteResult),
     TransactGet(TransactGetResult),
     TransactWrite,
+    StreamList(Vec<StreamSummary>),
+    StreamDescription(StreamDescription),
+    ShardIterator(String),
+    StreamRecords(StreamRecordsResult),
+    TimeToLiveDescription(TimeToLiveDescription),
+    Utility(UtilityResult),
     Empty,
     Error(ProtocolError),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamSummary {
+    pub stream_arn: String,
+    pub table_name: String,
+    pub stream_label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamDescription {
+    pub stream_arn: String,
+    pub table_name: String,
+    pub stream_label: String,
+    pub stream_status: StreamStatus,
+    pub stream_view_type: StreamViewType,
+    pub shards: Vec<ShardDescription>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamStatus {
+    Enabled,
+    Disabled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamViewType {
+    NewAndOldImages,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShardDescription {
+    pub shard_id: String,
+    pub starting_sequence_number: String,
+    pub ending_sequence_number: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GetShardIteratorRequest {
+    pub stream_arn: String,
+    pub shard_id: String,
+    pub shard_iterator_type: ShardIteratorType,
+    pub sequence_number: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShardIteratorType {
+    TrimHorizon,
+    Latest,
+    AtSequenceNumber,
+    AfterSequenceNumber,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamRecordsResult {
+    pub records: Vec<StreamRecord>,
+    pub next_shard_iterator: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamRecord {
+    pub event_id: String,
+    pub event_name: StreamEventName,
+    pub table_name: String,
+    pub keys: AttributeMap,
+    pub old_image: Option<AttributeMap>,
+    pub new_image: Option<AttributeMap>,
+    pub sequence_number: String,
+    pub approximate_creation_date_time: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamEventName {
+    Insert,
+    Modify,
+    Remove,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateTimeToLiveRequest {
+    pub table_name: String,
+    pub attribute_name: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimeToLiveDescription {
+    pub table_name: String,
+    pub attribute_name: Option<String>,
+    pub status: TimeToLiveStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TimeToLiveStatus {
+    Enabled,
+    Disabled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UtilityResult {
+    pub status: String,
+    pub affected_count: Option<usize>,
+    pub path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

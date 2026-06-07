@@ -7,8 +7,11 @@ use crate::{
     BatchWriteItem, BatchWriteRequest, BatchWriteResult, ErrorKind, ExpressionContext, IndexKind,
     IndexProjection, KeyCondition, KeySchema, KeyType, OperationName, ProtocolError, QueryRequest,
     ReadOptions, ReadResult, Request, Response, ReturnValues, SecondaryIndexDefinition, Select,
-    SortCondition, TableDefinition, TableStatus, TransactGetItem, TransactGetRequest,
-    TransactGetResult, TransactWriteItem, TransactWriteRequest, UpdateItemRequest,
+    ShardDescription, ShardIteratorType, SortCondition, StreamDescription, StreamEventName,
+    StreamRecord, StreamRecordsResult, StreamStatus, StreamSummary, StreamViewType,
+    TableDefinition, TableStatus, TimeToLiveDescription, TimeToLiveStatus, TransactGetItem,
+    TransactGetRequest, TransactGetResult, TransactWriteItem, TransactWriteRequest,
+    UpdateItemRequest, UpdateTimeToLiveRequest, UtilityResult,
 };
 
 pub fn decode_request(operation: &OperationName, body: &str) -> Result<Request, ProtocolError> {
@@ -97,6 +100,68 @@ pub fn decode_request(operation: &OperationName, body: &str) -> Result<Request, 
             let dto: TransactWriteItemsRequestDto = parse_json(body)?;
             dto.try_into()
         }
+        OperationName::ListStreams => {
+            let dto: ListStreamsRequestDto = parse_json(body)?;
+            Ok(Request::ListStreams {
+                table_name: dto.table_name,
+            })
+        }
+        OperationName::DescribeStream => {
+            let dto: DescribeStreamRequestDto = parse_json(body)?;
+            Ok(Request::DescribeStream {
+                stream_arn: dto.stream_arn,
+            })
+        }
+        OperationName::GetShardIterator => {
+            let dto: GetShardIteratorRequestDto = parse_json(body)?;
+            dto.try_into()
+        }
+        OperationName::GetRecords => {
+            let dto: GetRecordsRequestDto = parse_json(body)?;
+            Ok(Request::GetRecords {
+                shard_iterator: dto.shard_iterator,
+                limit: dto.limit,
+            })
+        }
+        OperationName::UpdateTimeToLive => {
+            let dto: UpdateTimeToLiveRequestDto = parse_json(body)?;
+            Ok(Request::UpdateTimeToLive(UpdateTimeToLiveRequest {
+                table_name: dto.table_name,
+                attribute_name: dto.time_to_live_specification.attribute_name,
+                enabled: dto.time_to_live_specification.enabled,
+            }))
+        }
+        OperationName::DescribeTimeToLive => {
+            let dto: TableNameRequestDto = parse_json(body)?;
+            Ok(Request::DescribeTimeToLive {
+                table_name: dto.table_name,
+            })
+        }
+        OperationName::SweepTimeToLive => {
+            let dto: SweepTimeToLiveRequestDto = parse_json(body)?;
+            Ok(Request::SweepTimeToLive {
+                now_epoch_seconds: dto.now_epoch_seconds,
+            })
+        }
+        OperationName::ResetDatabase => {
+            let _: serde_json::Value = parse_json(body)?;
+            Ok(Request::ResetDatabase)
+        }
+        OperationName::SnapshotDatabase => {
+            let dto: PathRequestDto = parse_json(body)?;
+            Ok(Request::SnapshotDatabase { path: dto.path })
+        }
+        OperationName::RestoreSnapshot => {
+            let dto: PathRequestDto = parse_json(body)?;
+            Ok(Request::RestoreSnapshot { path: dto.path })
+        }
+        OperationName::SeedTable => {
+            let dto: SeedTableRequestDto = parse_json(body)?;
+            Ok(Request::SeedTable {
+                table_name: dto.table_name,
+                items: dto.items,
+            })
+        }
         OperationName::Unknown(name) => Err(ProtocolError::new(
             ErrorKind::UnknownOperationException,
             format!("Unknown operation: {name}"),
@@ -134,6 +199,14 @@ pub fn encode_response(_operation: &OperationName, response: &Response) -> serde
         Response::BatchWrite(result) => encode_batch_write_result(result),
         Response::TransactGet(result) => encode_transact_get_result(result),
         Response::TransactWrite => serde_json::json!({}),
+        Response::StreamList(streams) => encode_stream_list(streams),
+        Response::StreamDescription(description) => encode_stream_description(description),
+        Response::ShardIterator(iterator) => serde_json::json!({
+            "ShardIterator": iterator
+        }),
+        Response::StreamRecords(result) => encode_stream_records(result),
+        Response::TimeToLiveDescription(description) => encode_ttl_description(description),
+        Response::Utility(result) => encode_utility_result(result),
         Response::Empty => serde_json::json!({}),
         Response::Error(error) => error.to_json_value(),
     }
@@ -226,6 +299,93 @@ struct ProjectionDto {
 #[serde(rename_all = "PascalCase")]
 struct TableNameRequestDto {
     table_name: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ListStreamsRequestDto {
+    table_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct DescribeStreamRequestDto {
+    stream_arn: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct GetShardIteratorRequestDto {
+    stream_arn: String,
+    shard_id: String,
+    shard_iterator_type: String,
+    sequence_number: Option<String>,
+}
+
+impl TryFrom<GetShardIteratorRequestDto> for Request {
+    type Error = ProtocolError;
+
+    fn try_from(value: GetShardIteratorRequestDto) -> Result<Self, Self::Error> {
+        let shard_iterator_type = match value.shard_iterator_type.as_str() {
+            "TRIM_HORIZON" => ShardIteratorType::TrimHorizon,
+            "LATEST" => ShardIteratorType::Latest,
+            "AT_SEQUENCE_NUMBER" => ShardIteratorType::AtSequenceNumber,
+            "AFTER_SEQUENCE_NUMBER" => ShardIteratorType::AfterSequenceNumber,
+            other => {
+                return Err(ProtocolError::new(
+                    ErrorKind::ValidationException,
+                    format!("Unsupported ShardIteratorType: {other}"),
+                ));
+            }
+        };
+
+        Ok(Request::GetShardIterator(crate::GetShardIteratorRequest {
+            stream_arn: value.stream_arn,
+            shard_id: value.shard_id,
+            shard_iterator_type,
+            sequence_number: value.sequence_number,
+        }))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct GetRecordsRequestDto {
+    shard_iterator: String,
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct UpdateTimeToLiveRequestDto {
+    table_name: String,
+    time_to_live_specification: TimeToLiveSpecificationDto,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct TimeToLiveSpecificationDto {
+    attribute_name: String,
+    enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct SweepTimeToLiveRequestDto {
+    now_epoch_seconds: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct PathRequestDto {
+    path: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct SeedTableRequestDto {
+    table_name: String,
+    items: Vec<AttributeMap>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -988,6 +1148,145 @@ fn encode_transact_get_result(result: &TransactGetResult) -> serde_json::Value {
             }
         }).collect::<Vec<_>>()
     })
+}
+
+fn encode_stream_list(streams: &[StreamSummary]) -> serde_json::Value {
+    serde_json::json!({
+        "Streams": streams.iter().map(|stream| {
+            serde_json::json!({
+                "StreamArn": stream.stream_arn,
+                "TableName": stream.table_name,
+                "StreamLabel": stream.stream_label
+            })
+        }).collect::<Vec<_>>()
+    })
+}
+
+fn encode_stream_description(description: &StreamDescription) -> serde_json::Value {
+    serde_json::json!({
+        "StreamDescription": {
+            "StreamArn": description.stream_arn,
+            "StreamLabel": description.stream_label,
+            "StreamStatus": stream_status_name(&description.stream_status),
+            "StreamViewType": stream_view_type_name(&description.stream_view_type),
+            "TableName": description.table_name,
+            "CreationRequestDateTime": 0,
+            "Shards": description.shards.iter().map(encode_shard_description).collect::<Vec<_>>()
+        }
+    })
+}
+
+fn encode_shard_description(shard: &ShardDescription) -> serde_json::Value {
+    let mut range = serde_json::Map::new();
+    range.insert(
+        "StartingSequenceNumber".to_string(),
+        serde_json::json!(shard.starting_sequence_number),
+    );
+    if let Some(ending) = &shard.ending_sequence_number {
+        range.insert(
+            "EndingSequenceNumber".to_string(),
+            serde_json::json!(ending),
+        );
+    }
+    serde_json::json!({
+        "ShardId": shard.shard_id,
+        "SequenceNumberRange": serde_json::Value::Object(range)
+    })
+}
+
+fn encode_stream_records(result: &StreamRecordsResult) -> serde_json::Value {
+    serde_json::json!({
+        "Records": result.records.iter().map(encode_stream_record).collect::<Vec<_>>(),
+        "NextShardIterator": result.next_shard_iterator
+    })
+}
+
+fn encode_stream_record(record: &StreamRecord) -> serde_json::Value {
+    let mut dynamodb = serde_json::Map::new();
+    dynamodb.insert(
+        "ApproximateCreationDateTime".to_string(),
+        serde_json::json!(record.approximate_creation_date_time),
+    );
+    dynamodb.insert("Keys".to_string(), serde_json::json!(record.keys));
+    if let Some(old_image) = &record.old_image {
+        dynamodb.insert("OldImage".to_string(), serde_json::json!(old_image));
+    }
+    if let Some(new_image) = &record.new_image {
+        dynamodb.insert("NewImage".to_string(), serde_json::json!(new_image));
+    }
+    dynamodb.insert(
+        "SequenceNumber".to_string(),
+        serde_json::json!(record.sequence_number),
+    );
+    dynamodb.insert("SizeBytes".to_string(), serde_json::json!(0));
+    dynamodb.insert(
+        "StreamViewType".to_string(),
+        serde_json::json!(stream_view_type_name(&StreamViewType::NewAndOldImages)),
+    );
+
+    serde_json::json!({
+        "eventID": record.event_id,
+        "eventName": stream_event_name(&record.event_name),
+        "eventSource": "aws:dynamodb",
+        "eventVersion": "1.1",
+        "awsRegion": "local",
+        "dynamodb": serde_json::Value::Object(dynamodb)
+    })
+}
+
+fn encode_ttl_description(description: &TimeToLiveDescription) -> serde_json::Value {
+    let mut ttl = serde_json::Map::new();
+    ttl.insert(
+        "TimeToLiveStatus".to_string(),
+        serde_json::json!(ttl_status_name(&description.status)),
+    );
+    if let Some(attribute_name) = &description.attribute_name {
+        ttl.insert(
+            "AttributeName".to_string(),
+            serde_json::json!(attribute_name),
+        );
+    }
+    serde_json::json!({ "TimeToLiveDescription": serde_json::Value::Object(ttl) })
+}
+
+fn encode_utility_result(result: &UtilityResult) -> serde_json::Value {
+    let mut value = serde_json::Map::new();
+    value.insert("Status".to_string(), serde_json::json!(result.status));
+    if let Some(count) = result.affected_count {
+        value.insert("AffectedCount".to_string(), serde_json::json!(count));
+    }
+    if let Some(path) = &result.path {
+        value.insert("Path".to_string(), serde_json::json!(path));
+    }
+    serde_json::Value::Object(value)
+}
+
+fn stream_status_name(value: &StreamStatus) -> &'static str {
+    match value {
+        StreamStatus::Enabled => "ENABLED",
+        StreamStatus::Disabled => "DISABLED",
+    }
+}
+
+fn stream_view_type_name(value: &StreamViewType) -> &'static str {
+    match value {
+        StreamViewType::NewAndOldImages => "NEW_AND_OLD_IMAGES",
+    }
+}
+
+fn stream_event_name(value: &StreamEventName) -> &'static str {
+    match value {
+        StreamEventName::Insert => "INSERT",
+        StreamEventName::Modify => "MODIFY",
+        StreamEventName::Remove => "REMOVE",
+    }
+}
+
+fn ttl_status_name(value: &TimeToLiveStatus) -> &'static str {
+    match value {
+        TimeToLiveStatus::Enabled => "ENABLED",
+        TimeToLiveStatus::Disabled => "DISABLED",
+    }
 }
 
 fn transact_write_action(
@@ -1895,6 +2194,143 @@ mod tests {
             encode_response(&OperationName::TransactWriteItems, &Response::TransactWrite),
             json!({})
         );
+    }
+
+    #[test]
+    fn decodes_stream_ttl_and_utility_request_dtos() {
+        assert_eq!(
+            decode_request(
+                &OperationName::ListStreams,
+                &json!({"TableName": "Users"}).to_string()
+            )
+            .unwrap(),
+            Request::ListStreams {
+                table_name: Some("Users".to_string())
+            }
+        );
+        assert_eq!(
+            decode_request(
+                &OperationName::GetShardIterator,
+                &json!({
+                    "StreamArn": "arn:local",
+                    "ShardId": "shard-000000000000",
+                    "ShardIteratorType": "TRIM_HORIZON"
+                })
+                .to_string()
+            )
+            .unwrap(),
+            Request::GetShardIterator(crate::GetShardIteratorRequest {
+                stream_arn: "arn:local".to_string(),
+                shard_id: "shard-000000000000".to_string(),
+                shard_iterator_type: ShardIteratorType::TrimHorizon,
+                sequence_number: None,
+            })
+        );
+        assert_eq!(
+            decode_request(
+                &OperationName::UpdateTimeToLive,
+                &json!({
+                    "TableName": "Users",
+                    "TimeToLiveSpecification": {
+                        "AttributeName": "expires_at",
+                        "Enabled": true
+                    }
+                })
+                .to_string()
+            )
+            .unwrap(),
+            Request::UpdateTimeToLive(UpdateTimeToLiveRequest {
+                table_name: "Users".to_string(),
+                attribute_name: "expires_at".to_string(),
+                enabled: true,
+            })
+        );
+        assert_eq!(
+            decode_request(
+                &OperationName::SweepTimeToLive,
+                &json!({"NowEpochSeconds": 50}).to_string()
+            )
+            .unwrap(),
+            Request::SweepTimeToLive {
+                now_epoch_seconds: 50
+            }
+        );
+        assert_eq!(
+            decode_request(
+                &OperationName::SeedTable,
+                &json!({
+                    "TableName": "Users",
+                    "Items": [{"pk": {"S": "u#1"}}]
+                })
+                .to_string()
+            )
+            .unwrap(),
+            Request::SeedTable {
+                table_name: "Users".to_string(),
+                items: vec![BTreeMap::from([(
+                    "pk".to_string(),
+                    AttributeValue::S("u#1".to_string())
+                )])]
+            }
+        );
+    }
+
+    #[test]
+    fn encodes_stream_ttl_and_utility_responses() {
+        let record = StreamRecord {
+            event_id: "1".to_string(),
+            event_name: StreamEventName::Insert,
+            table_name: "Users".to_string(),
+            keys: BTreeMap::from([("pk".to_string(), AttributeValue::S("u#1".to_string()))]),
+            old_image: None,
+            new_image: Some(BTreeMap::from([(
+                "pk".to_string(),
+                AttributeValue::S("u#1".to_string()),
+            )])),
+            sequence_number: "1".to_string(),
+            approximate_creation_date_time: 1,
+        };
+        let encoded = encode_response(
+            &OperationName::GetRecords,
+            &Response::StreamRecords(StreamRecordsResult {
+                records: vec![record],
+                next_shard_iterator: "next".to_string(),
+            }),
+        );
+        assert_eq!(encoded["Records"][0]["eventName"], "INSERT");
+        assert_eq!(
+            encoded["Records"][0]["dynamodb"]["NewImage"]["pk"],
+            json!({"S": "u#1"})
+        );
+        assert_eq!(encoded["NextShardIterator"], "next");
+
+        let encoded = encode_response(
+            &OperationName::DescribeTimeToLive,
+            &Response::TimeToLiveDescription(TimeToLiveDescription {
+                table_name: "Users".to_string(),
+                attribute_name: Some("expires_at".to_string()),
+                status: TimeToLiveStatus::Enabled,
+            }),
+        );
+        assert_eq!(
+            encoded,
+            json!({
+                "TimeToLiveDescription": {
+                    "TimeToLiveStatus": "ENABLED",
+                    "AttributeName": "expires_at"
+                }
+            })
+        );
+
+        let encoded = encode_response(
+            &OperationName::ResetDatabase,
+            &Response::Utility(UtilityResult {
+                status: "OK".to_string(),
+                affected_count: Some(2),
+                path: None,
+            }),
+        );
+        assert_eq!(encoded, json!({"Status": "OK", "AffectedCount": 2}));
     }
 
     #[test]

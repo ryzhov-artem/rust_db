@@ -266,12 +266,6 @@ fn validate_sigv4_shape(headers: &HeaderMap, config: HttpConfig) -> Result<(), P
 fn operation_from_headers(headers: &HeaderMap) -> Result<OperationName, ProtocolError> {
     let target = header_to_str(headers, X_AMZ_TARGET, "X-Amz-Target")?;
     let target = Target::parse(target);
-    if target.is_streams_operation {
-        return Err(ProtocolError::new(
-            ErrorKind::UnknownOperationException,
-            "DynamoDB Streams operations are not supported by rustdb",
-        ));
-    }
 
     match target.operation {
         OperationName::Unknown(name) => Err(ProtocolError::new(
@@ -724,6 +718,119 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn raw_http_streams_ttl_and_utility_round_trip() {
+        let (addr, server) = spawn_server(HttpConfig::aws_sdk()).await;
+
+        let response = post(
+            &addr,
+            "CreateTable",
+            &json!({
+                "TableName": "Users",
+                "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+                "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}]
+            })
+            .to_string(),
+            DYNAMODB_JSON_CONTENT_TYPE,
+            true,
+        )
+        .await;
+        assert_eq!(response.status, 200);
+
+        let response = post(
+            &addr,
+            "UpdateTimeToLive",
+            &json!({
+                "TableName": "Users",
+                "TimeToLiveSpecification": {
+                    "AttributeName": "expires_at",
+                    "Enabled": true
+                }
+            })
+            .to_string(),
+            DYNAMODB_JSON_CONTENT_TYPE,
+            true,
+        )
+        .await;
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            response.json()["TimeToLiveDescription"]["TimeToLiveStatus"],
+            "ENABLED"
+        );
+
+        let response = post(
+            &addr,
+            "SeedTable",
+            &json!({
+                "TableName": "Users",
+                "Items": [{
+                    "pk": {"S": "u#1"},
+                    "expires_at": {"N": "10"}
+                }]
+            })
+            .to_string(),
+            DYNAMODB_JSON_CONTENT_TYPE,
+            true,
+        )
+        .await;
+        assert_eq!(response.status, 200);
+        assert_eq!(response.json()["AffectedCount"], 1);
+
+        let response = post_streams(
+            &addr,
+            "ListStreams",
+            &json!({"TableName": "Users"}).to_string(),
+            true,
+        )
+        .await;
+        assert_eq!(response.status, 200);
+        let stream_arn = response.json()["Streams"][0]["StreamArn"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let response = post_streams(
+            &addr,
+            "GetShardIterator",
+            &json!({
+                "StreamArn": stream_arn,
+                "ShardId": "shard-000000000000",
+                "ShardIteratorType": "TRIM_HORIZON"
+            })
+            .to_string(),
+            true,
+        )
+        .await;
+        assert_eq!(response.status, 200);
+        let iterator = response.json()["ShardIterator"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let response = post_streams(
+            &addr,
+            "GetRecords",
+            &json!({"ShardIterator": iterator}).to_string(),
+            true,
+        )
+        .await;
+        assert_eq!(response.status, 200);
+        assert_eq!(response.json()["Records"][0]["eventName"], "INSERT");
+
+        let response = post(
+            &addr,
+            "SweepTimeToLive",
+            &json!({"NowEpochSeconds": 20}).to_string(),
+            DYNAMODB_JSON_CONTENT_TYPE,
+            true,
+        )
+        .await;
+        assert_eq!(response.status, 200);
+        assert_eq!(response.json()["AffectedCount"], 1);
+
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn strict_mode_rejects_missing_auth_but_fast_tests_allows_it() {
         let (addr, server) = spawn_server(HttpConfig::aws_sdk()).await;
         let response = post(&addr, "ListTables", "{}", DYNAMODB_JSON_CONTENT_TYPE, false).await;
@@ -787,8 +894,44 @@ mod tests {
         content_type: &str,
         include_auth: bool,
     ) -> RawResponse {
+        post_with_prefix(
+            addr,
+            "DynamoDB_20120810.",
+            target,
+            body,
+            content_type,
+            include_auth,
+        )
+        .await
+    }
+
+    async fn post_streams(
+        addr: &SocketAddr,
+        target: &str,
+        body: &str,
+        include_auth: bool,
+    ) -> RawResponse {
+        post_with_prefix(
+            addr,
+            "DynamoDBStreams_20120810.",
+            target,
+            body,
+            DYNAMODB_JSON_CONTENT_TYPE,
+            include_auth,
+        )
+        .await
+    }
+
+    async fn post_with_prefix(
+        addr: &SocketAddr,
+        target_prefix: &str,
+        target: &str,
+        body: &str,
+        content_type: &str,
+        include_auth: bool,
+    ) -> RawResponse {
         let mut headers = format!(
-            "POST / HTTP/1.1\r\nHost: {addr}\r\nX-Amz-Target: DynamoDB_20120810.{target}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            "POST / HTTP/1.1\r\nHost: {addr}\r\nX-Amz-Target: {target_prefix}{target}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
             body.len()
         );
         if include_auth {

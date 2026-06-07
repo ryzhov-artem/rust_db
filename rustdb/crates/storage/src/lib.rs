@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use rustdb_protocol::{AttributeMap, AttributeValue, Key, ProtocolError, TableDefinition};
 
 #[cfg(any(test, feature = "test-support"))]
@@ -69,4 +71,23 @@ pub trait Storage {
         exclusive_start_key: Option<&Key>,
         limit: Option<usize>,
     ) -> StorageResult<ReadPage>;
+
+    fn reset_storage(&mut self) -> StorageResult<()> {
+        Err(unsupported_storage_utility("reset"))
+    }
+
+    fn snapshot_storage(&self, _path: &Path) -> StorageResult<()> {
+        Err(unsupported_storage_utility("snapshot"))
+    }
+
+    fn restore_storage(&mut self, _path: &Path) -> StorageResult<()> {
+        Err(unsupported_storage_utility("restore"))
+    }
+}
+
+fn unsupported_storage_utility(operation: &str) -> ProtocolError {
+    ProtocolError::new(
+        rustdb_protocol::ErrorKind::ValidationException,
+        format!("Storage backend does not support {operation}"),
+    )
 }
