@@ -12,6 +12,8 @@ building a Rust implementation focused on fast test environments.
 - `rustdb` - our Rust skeleton for a DynamoDB-compatible test engine.
 - `COMPARISON.md` - repeatable commands for running and smoke-testing all
   targets.
+- `rustdb/docs/conformance.md` - Phase 10 conformance harness usage,
+  compatibility table, and divergence registry.
 
 ## Baseline Targets
 
@@ -37,4 +39,4 @@ AWS documentation currently recommends DynamoDB Local v3.x for local testing and
 notes that v2.6.0+ requires JRE 17 or newer.
 
 See `COMPARISON.md` for exact commands to start all targets and run the same
-smoke request against each one.
+smoke request or conformance harness against each one.

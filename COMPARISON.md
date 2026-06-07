@@ -75,3 +75,25 @@ aws dynamodb list-tables \
 Set `--endpoint-url` to `http://localhost:8001` for Dynoxide and
 `http://localhost:8002` for RustDB.
 
+## Conformance Harness
+
+The Node.js AWS SDK project contains the Phase 10 endpoint-agnostic conformance
+harness. Start the targets above, then run:
+
+```bash
+cd /Users/artemrizhov/Desktop/winc/dynamo/node_projects/aws-sdk-smoke
+RUSTDB_ENDPOINT=http://127.0.0.1:8002 \
+DYNOXIDE_ENDPOINT=http://127.0.0.1:8001 \
+DDB_LOCAL_ENDPOINT=http://127.0.0.1:8000 \
+npm run conformance:local
+```
+
+RustDB-only quick check:
+
+```bash
+cd /Users/artemrizhov/Desktop/winc/dynamo/node_projects/aws-sdk-smoke
+npm run conformance:rustdb
+```
+
+The compatibility table and known divergence registry live in
+`rustdb/docs/conformance.md`.

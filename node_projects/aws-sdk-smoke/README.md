@@ -41,3 +41,34 @@ DYNAMODB_ENDPOINT=http://127.0.0.1:8000 npm run test:rustdb
 DYNAMODB_ENDPOINT=http://127.0.0.1:8001 npm run test:rustdb
 DYNAMODB_ENDPOINT=http://127.0.0.1:8002 npm run test:rustdb
 ```
+
+## Conformance Harness
+
+The conformance harness runs endpoint-agnostic AWS SDK checks and prints a
+Markdown result table. It defaults to RustDB:
+
+```bash
+cd /Users/artemrizhov/Desktop/winc/dynamo/node_projects/aws-sdk-smoke
+npm run conformance:rustdb
+```
+
+Compare all local targets after starting them in separate terminals:
+
+```bash
+RUSTDB_ENDPOINT=http://127.0.0.1:8002 \
+DYNOXIDE_ENDPOINT=http://127.0.0.1:8001 \
+DDB_LOCAL_ENDPOINT=http://127.0.0.1:8000 \
+npm run conformance:local
+```
+
+Useful filters:
+
+```bash
+npm run conformance -- --list
+npm run conformance -- --target=rustdb --tier=tier1
+npm run conformance -- --targets=rustdb,ddb-local --tiers=tier1,tier2
+npm run conformance -- --target=rustdb --report=../../reports/conformance/rustdb.json
+```
+
+Known divergences are reported as `KNOWN` by default and do not fail the run.
+Use `--include-known` to execute them anyway.

@@ -9,7 +9,10 @@
     "test:rustdb": "node scripts/smoke-rustdb.cjs",
     "test:expressions": "node scripts/smoke-expressions.cjs",
     "test:indexes": "node scripts/smoke-indexes.cjs",
-    "test:batch-transactions": "node scripts/smoke-batch-transactions.cjs"
+    "test:batch-transactions": "node scripts/smoke-batch-transactions.cjs",
+    "conformance": "node scripts/conformance.cjs",
+    "conformance:rustdb": "CONFORMANCE_TARGETS=rustdb node scripts/conformance.cjs",
+    "conformance:local": "CONFORMANCE_TARGETS=rustdb,dynoxide,ddb-local node scripts/conformance.cjs"
   },
   "dependencies": {
     "@aws-sdk/client-dynamodb": "^3.0.0",
