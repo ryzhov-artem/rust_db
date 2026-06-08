@@ -22,6 +22,9 @@ test/*.tar.gz.sha256
 *.sqlite3
 reports/
 
+# Local research notes
+rustdb/docs/
+
 # OS/editor noise
 .DS_Store
 *.swp

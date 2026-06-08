@@ -104,5 +104,4 @@ BENCH_WARMUP=100 BENCH_ITERATIONS=1000 BENCH_REPORT=../../reports/benchmarks/rus
 npm run bench:startup -- --target=rustdb
 ```
 
-See `/Users/artemrizhov/Desktop/winc/dynamo/rustdb/docs/benchmarking.md` for
-the full benchmark workflow and interpretation rules.
+Use `npm run bench -- --list` for the current target and operation list.

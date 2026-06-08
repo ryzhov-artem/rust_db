@@ -12,10 +12,6 @@ building a Rust implementation focused on fast test environments.
 - `rustdb` - our Rust skeleton for a DynamoDB-compatible test engine.
 - `COMPARISON.md` - repeatable commands for running and smoke-testing all
   targets.
-- `rustdb/docs/conformance.md` - Phase 10 conformance harness usage,
-  compatibility table, and divergence registry.
-- `rustdb/docs/benchmarking.md` - Phase 11 benchmark harness usage for
-  operation latency and startup timing.
 
 ## Baseline Targets
 

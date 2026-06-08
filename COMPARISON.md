@@ -95,8 +95,7 @@ cd /Users/artemrizhov/Desktop/winc/dynamo/node_projects/aws-sdk-smoke
 npm run conformance:rustdb
 ```
 
-The compatibility table and known divergence registry live in
-`rustdb/docs/conformance.md`.
+Known divergences are reported by the harness as `KNOWN` entries.
 
 ## Benchmark Harness
 
@@ -121,4 +120,4 @@ cd /Users/artemrizhov/Desktop/winc/dynamo/node_projects/aws-sdk-smoke
 npm run bench:startup -- --target=rustdb
 ```
 
-Full benchmark notes live in `rustdb/docs/benchmarking.md`.
+Use `npm run bench -- --list` for the current target and operation list.
