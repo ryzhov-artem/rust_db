@@ -97,3 +97,28 @@ npm run conformance:rustdb
 
 The compatibility table and known divergence registry live in
 `rustdb/docs/conformance.md`.
+
+## Benchmark Harness
+
+Use benchmarks after conformance is green. The benchmark harness measures
+repeated warm AWS SDK operations and can separately measure script-to-ready
+startup time.
+
+```bash
+cd /Users/artemrizhov/Desktop/winc/dynamo/node_projects/aws-sdk-smoke
+BENCH_WARMUP=100 \
+BENCH_ITERATIONS=1000 \
+RUSTDB_ENDPOINT=http://localhost:8002 \
+DYNOXIDE_ENDPOINT=http://localhost:8001 \
+DDB_LOCAL_ENDPOINT=http://localhost:8000 \
+npm run bench:local
+```
+
+Startup timing example:
+
+```bash
+cd /Users/artemrizhov/Desktop/winc/dynamo/node_projects/aws-sdk-smoke
+npm run bench:startup -- --target=rustdb
+```
+
+Full benchmark notes live in `rustdb/docs/benchmarking.md`.

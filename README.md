@@ -14,6 +14,8 @@ building a Rust implementation focused on fast test environments.
   targets.
 - `rustdb/docs/conformance.md` - Phase 10 conformance harness usage,
   compatibility table, and divergence registry.
+- `rustdb/docs/benchmarking.md` - Phase 11 benchmark harness usage for
+  operation latency and startup timing.
 
 ## Baseline Targets
 

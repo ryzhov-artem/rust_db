@@ -12,7 +12,11 @@
     "test:batch-transactions": "node scripts/smoke-batch-transactions.cjs",
     "conformance": "node scripts/conformance.cjs",
     "conformance:rustdb": "CONFORMANCE_TARGETS=rustdb node scripts/conformance.cjs",
-    "conformance:local": "CONFORMANCE_TARGETS=rustdb,dynoxide,ddb-local node scripts/conformance.cjs"
+    "conformance:local": "CONFORMANCE_TARGETS=rustdb,dynoxide,ddb-local node scripts/conformance.cjs",
+    "bench": "node scripts/benchmark.cjs",
+    "bench:rustdb": "BENCH_TARGETS=rustdb node scripts/benchmark.cjs",
+    "bench:local": "BENCH_TARGETS=rustdb,dynoxide,ddb-local node scripts/benchmark.cjs",
+    "bench:startup": "node scripts/benchmark.cjs --startup"
   },
   "dependencies": {
     "@aws-sdk/client-dynamodb": "^3.0.0",

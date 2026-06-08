@@ -20,6 +20,7 @@ test/*.tar.gz.sha256
 *.db-journal
 *.sqlite
 *.sqlite3
+reports/
 
 # OS/editor noise
 .DS_Store

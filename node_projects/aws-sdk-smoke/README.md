@@ -72,3 +72,37 @@ npm run conformance -- --target=rustdb --report=../../reports/conformance/rustdb
 
 Known divergences are reported as `KNOWN` by default and do not fail the run.
 Use `--include-known` to execute them anyway.
+
+## Benchmark Harness
+
+The benchmark harness is separate from conformance. It measures repeated warm
+operations through the AWS SDK and reports `ops/sec`, `p50`, `p95`, `p99`, and
+related latency statistics.
+
+RustDB only:
+
+```bash
+cd /Users/artemrizhov/Desktop/winc/dynamo/node_projects/aws-sdk-smoke
+npm run bench:rustdb
+```
+
+All local targets:
+
+```bash
+RUSTDB_ENDPOINT=http://localhost:8002 \
+DYNOXIDE_ENDPOINT=http://localhost:8001 \
+DDB_LOCAL_ENDPOINT=http://localhost:8000 \
+npm run bench:local
+```
+
+Useful controls:
+
+```bash
+npm run bench -- --list
+npm run bench -- --target=rustdb --operations=PutItem,GetItem,Query
+BENCH_WARMUP=100 BENCH_ITERATIONS=1000 BENCH_REPORT=../../reports/benchmarks/rustdb.json npm run bench:rustdb
+npm run bench:startup -- --target=rustdb
+```
+
+See `/Users/artemrizhov/Desktop/winc/dynamo/rustdb/docs/benchmarking.md` for
+the full benchmark workflow and interpretation rules.
