@@ -50,11 +50,7 @@ where
         .unwrap_or_else(Response::Error)
 }
 
-pub(crate) fn execute_get_item<S>(
-    storage: &mut S,
-    table_name: String,
-    key: AttributeMap,
-) -> Response
+pub(crate) fn execute_get_item<S>(storage: &S, table_name: String, key: AttributeMap) -> Response
 where
     S: Storage,
 {

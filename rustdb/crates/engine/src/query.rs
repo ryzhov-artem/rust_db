@@ -4,7 +4,7 @@ use rustdb_storage::Storage;
 use crate::read::read_response;
 use crate::validation::validate_query;
 
-pub(crate) fn execute_query<S>(storage: &mut S, query: QueryRequest) -> Response
+pub(crate) fn execute_query<S>(storage: &S, query: QueryRequest) -> Response
 where
     S: Storage,
 {

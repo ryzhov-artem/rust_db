@@ -23,6 +23,42 @@ pub struct Engine<S> {
     ttl: ttl::TtlState,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessMode {
+    ReadOnly,
+    WriteExclusive,
+}
+
+pub fn request_access_mode(request: &Request) -> AccessMode {
+    match request {
+        Request::DescribeTable { .. }
+        | Request::ListTables
+        | Request::GetItem { .. }
+        | Request::Scan { .. }
+        | Request::Query(_)
+        | Request::BatchGetItem(_)
+        | Request::TransactGetItems(_)
+        | Request::ListStreams { .. }
+        | Request::DescribeStream { .. }
+        | Request::GetShardIterator(_)
+        | Request::GetRecords { .. }
+        | Request::DescribeTimeToLive { .. }
+        | Request::SnapshotDatabase { .. } => AccessMode::ReadOnly,
+        Request::CreateTable(_)
+        | Request::DeleteTable { .. }
+        | Request::PutItem { .. }
+        | Request::DeleteItem { .. }
+        | Request::UpdateItem(_)
+        | Request::BatchWriteItem(_)
+        | Request::TransactWriteItems(_)
+        | Request::UpdateTimeToLive(_)
+        | Request::SweepTimeToLive { .. }
+        | Request::ResetDatabase
+        | Request::RestoreSnapshot { .. }
+        | Request::SeedTable { .. } => AccessMode::WriteExclusive,
+    }
+}
+
 impl<S> Engine<S>
 where
     S: Storage,
@@ -82,7 +118,7 @@ where
                 return_values,
             ),
             Request::GetItem { table_name, key } => {
-                item::execute_get_item(&mut self.storage, table_name, key)
+                item::execute_get_item(&self.storage, table_name, key)
             }
             Request::DeleteItem {
                 table_name,
@@ -98,12 +134,12 @@ where
                 return_values,
             ),
             Request::UpdateItem(request) => self.execute_update_item_recorded(request),
-            Request::BatchGetItem(request) => batch::execute_batch_get(&mut self.storage, request),
+            Request::BatchGetItem(request) => batch::execute_batch_get(&self.storage, request),
             Request::BatchWriteItem(request) => {
                 batch::execute_batch_write(&mut self.storage, request)
             }
             Request::TransactGetItems(request) => {
-                batch::execute_transact_get(&mut self.storage, request)
+                batch::execute_transact_get(&self.storage, request)
             }
             Request::TransactWriteItems(request) => {
                 batch::execute_transact_write(&mut self.storage, request)
@@ -166,8 +202,8 @@ where
             Request::Scan {
                 table_name,
                 options,
-            } => scan::execute_scan(&mut self.storage, table_name, options),
-            Request::Query(query) => query::execute_query(&mut self.storage, query),
+            } => scan::execute_scan(&self.storage, table_name, options),
+            Request::Query(query) => query::execute_query(&self.storage, query),
         }
     }
 
@@ -329,6 +365,137 @@ mod tests {
     use rustdb_storage_memory::MemoryStorage;
 
     use super::*;
+
+    #[test]
+    fn request_access_mode_classifies_read_only_operations() {
+        let key = item([("pk", AttributeValue::S("user#1".to_string()))]);
+        let read_only = vec![
+            Request::DescribeTable {
+                table_name: "Users".to_string(),
+            },
+            Request::ListTables,
+            Request::GetItem {
+                table_name: "Users".to_string(),
+                key: key.clone(),
+            },
+            Request::Scan {
+                table_name: "Users".to_string(),
+                options: ReadOptions::default(),
+            },
+            Request::Query(QueryRequest {
+                table_name: "Users".to_string(),
+                key_condition: KeyCondition {
+                    partition_key: "pk".to_string(),
+                    partition_value: AttributeValue::S("user#1".to_string()),
+                    sort_key: None,
+                    sort_condition: None,
+                },
+                scan_index_forward: true,
+                options: ReadOptions::default(),
+            }),
+            Request::BatchGetItem(BatchGetRequest {
+                request_items: BTreeMap::new(),
+            }),
+            Request::TransactGetItems(TransactGetRequest { items: Vec::new() }),
+            Request::ListStreams { table_name: None },
+            Request::DescribeStream {
+                stream_arn: "arn:aws:dynamodb:local:000000000000:table/Users/stream/rustdb"
+                    .to_string(),
+            },
+            Request::GetShardIterator(GetShardIteratorRequest {
+                stream_arn: "arn:aws:dynamodb:local:000000000000:table/Users/stream/rustdb"
+                    .to_string(),
+                shard_id: streams::SHARD_ID.to_string(),
+                shard_iterator_type: ShardIteratorType::TrimHorizon,
+                sequence_number: None,
+            }),
+            Request::GetRecords {
+                shard_iterator: "rustdb-iterator::stream::0".to_string(),
+                limit: None,
+            },
+            Request::DescribeTimeToLive {
+                table_name: "Users".to_string(),
+            },
+            Request::SnapshotDatabase {
+                path: "snapshot.sqlite".to_string(),
+            },
+        ];
+
+        for request in read_only {
+            assert_eq!(
+                request_access_mode(&request),
+                AccessMode::ReadOnly,
+                "{request:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn request_access_mode_classifies_write_exclusive_operations() {
+        let key = item([("pk", AttributeValue::S("user#1".to_string()))]);
+        let user_item = item([
+            ("pk", AttributeValue::S("user#1".to_string())),
+            ("name", AttributeValue::S("Ada".to_string())),
+        ]);
+        let write_exclusive = vec![
+            Request::CreateTable(user_table_without_sort()),
+            Request::DeleteTable {
+                table_name: "Users".to_string(),
+            },
+            put_request("Users", user_item.clone()),
+            delete_request("Users", key.clone()),
+            Request::UpdateItem(UpdateItemRequest {
+                table_name: "Users".to_string(),
+                key: key.clone(),
+                update_expression: "SET name = :name".to_string(),
+                condition: None,
+                expression: ExpressionContext {
+                    names: BTreeMap::new(),
+                    values: BTreeMap::from([(
+                        ":name".to_string(),
+                        AttributeValue::S("Ada".to_string()),
+                    )]),
+                },
+                return_values: ReturnValues::None,
+            }),
+            Request::BatchWriteItem(BatchWriteRequest {
+                request_items: BTreeMap::new(),
+            }),
+            Request::TransactWriteItems(TransactWriteRequest {
+                items: vec![TransactWriteItem::Put {
+                    table_name: "Users".to_string(),
+                    item: user_item,
+                    condition: None,
+                    expression: ExpressionContext::default(),
+                }],
+                client_request_token: None,
+            }),
+            Request::UpdateTimeToLive(UpdateTimeToLiveRequest {
+                table_name: "Users".to_string(),
+                attribute_name: "expires_at".to_string(),
+                enabled: true,
+            }),
+            Request::SweepTimeToLive {
+                now_epoch_seconds: 1,
+            },
+            Request::ResetDatabase,
+            Request::RestoreSnapshot {
+                path: "snapshot.sqlite".to_string(),
+            },
+            Request::SeedTable {
+                table_name: "Users".to_string(),
+                items: Vec::new(),
+            },
+        ];
+
+        for request in write_exclusive {
+            assert_eq!(
+                request_access_mode(&request),
+                AccessMode::WriteExclusive,
+                "{request:?}"
+            );
+        }
+    }
 
     #[test]
     fn table_lifecycle_behaves_like_tier1_dynamodb() {

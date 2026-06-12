@@ -4,7 +4,7 @@ use rustdb_storage::Storage;
 use crate::read::read_response;
 use crate::validation::validate_read_options;
 
-pub(crate) fn execute_scan<S>(storage: &mut S, table_name: String, options: ReadOptions) -> Response
+pub(crate) fn execute_scan<S>(storage: &S, table_name: String, options: ReadOptions) -> Response
 where
     S: Storage,
 {

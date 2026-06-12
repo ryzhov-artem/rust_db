@@ -28,7 +28,7 @@ enum PreparedWrite {
     Check,
 }
 
-pub(crate) fn execute_batch_get<S>(storage: &mut S, request: BatchGetRequest) -> Response
+pub(crate) fn execute_batch_get<S>(storage: &S, request: BatchGetRequest) -> Response
 where
     S: Storage,
 {
@@ -125,7 +125,7 @@ where
     })
 }
 
-pub(crate) fn execute_transact_get<S>(storage: &mut S, request: TransactGetRequest) -> Response
+pub(crate) fn execute_transact_get<S>(storage: &S, request: TransactGetRequest) -> Response
 where
     S: Storage,
 {
