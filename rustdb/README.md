@@ -12,8 +12,8 @@ The design is intentionally split into small crates:
 - `rustdb-http` - future AWS JSON HTTP adapter.
 - `rustdb-server` - future CLI/server entry point.
 
-The first skeleton avoids third-party dependencies so it can compile before we
-commit to `axum`, `serde`, SQLite, or expression parsing crates.
+The first skeleton avoided third-party dependencies so it could compile before
+committing to `axum`, `serde`, SQLite, or expression parsing crates.
 
 ## Intended Direction
 
@@ -25,4 +25,3 @@ commit to `axum`, `serde`, SQLite, or expression parsing crates.
    - DynamoDB Local
    - Dynoxide
    - RustDB
-

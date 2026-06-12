@@ -18,7 +18,7 @@ The repository is cloned shallowly. Build and run it with:
 
 The script uses the prebuilt binary when available and falls back to
 `cargo run --release`. It uses Dynoxide's in-memory mode by default. Set
-`DYNOXIDE_DB_PATH` if you want a persistent SQLite file.
+`DYNOXIDE_DB_PATH` if you need a persistent SQLite file.
 
 ## DynamoDB Local
 
