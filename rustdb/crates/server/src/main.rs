@@ -8,6 +8,9 @@ use rustdb_storage_memory::MemoryStorage;
 use rustdb_storage_sqlite::SqliteStorage;
 use tokio::net::TcpListener;
 
+const REPOSITORY_URL: &str = "https://github.com/ryzhov-artem/rust_db";
+const WEBSITE_URL: &str = "https://www.ryzhov.website/";
+
 #[tokio::main]
 async fn main() -> ExitCode {
     tracing_subscriber::fmt::init();
@@ -22,13 +25,30 @@ async fn main() -> ExitCode {
 }
 
 async fn run() -> Result<(), Box<dyn Error>> {
-    let cli = Cli::parse(env::args().skip(1))?;
+    match Command::parse(env::args().skip(1))? {
+        Command::Serve(cli) => serve_command(cli).await,
+        Command::Help => {
+            println!("{}", help_text());
+            Ok(())
+        }
+        Command::Version => {
+            println!("{}", version_text());
+            Ok(())
+        }
+    }
+}
+
+async fn serve_command(cli: Cli) -> Result<(), Box<dyn Error>> {
     let addr = local_addr(&cli.host, cli.port)?;
     let listener = TcpListener::bind(addr).await?;
     let actual_addr = listener.local_addr()?;
     let config = HttpConfig { compat: cli.compat };
 
-    if let Some(db_path) = cli.db_path {
+    if let Some(db_path) = cli.db_path.as_deref() {
+        println!(
+            "{}",
+            startup_banner(actual_addr, "sqlite", cli.compat, Some(db_path))
+        );
         let engine = Engine::new(SqliteStorage::open(&db_path)?);
         tracing::info!(
             %actual_addr,
@@ -38,6 +58,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
         );
         serve(listener, engine, config).await?;
     } else {
+        println!(
+            "{}",
+            startup_banner(actual_addr, "memory", cli.compat, None)
+        );
         let engine = Engine::new(MemoryStorage::new());
         tracing::info!(
             %actual_addr,
@@ -58,32 +82,50 @@ struct Cli {
     db_path: Option<String>,
 }
 
-impl Cli {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Command {
+    Serve(Cli),
+    Help,
+    Version,
+}
+
+impl Command {
     fn parse<I>(args: I) -> Result<Self, String>
     where
         I: IntoIterator<Item = String>,
     {
         let mut args = args.into_iter();
         let Some(command) = args.next() else {
-            return Ok(Self::default());
+            return Ok(Self::Serve(Cli::default()));
         };
 
-        if command != "serve" {
-            return Err(format!("Unknown command: {command}\n{}", usage()));
+        match command.as_str() {
+            "serve" => Cli::parse_serve_args(args),
+            "help" | "--help" | "-h" => Ok(Self::Help),
+            "version" | "--version" | "-V" => Ok(Self::Version),
+            other => Err(format!("Unknown command: {other}\n{}", help_text())),
         }
+    }
+}
 
+impl Cli {
+    fn parse_serve_args<I>(args: I) -> Result<Command, String>
+    where
+        I: IntoIterator<Item = String>,
+    {
         let mut cli = Self::default();
+        let mut args = args.into_iter();
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--host" => {
                     cli.host = args
                         .next()
-                        .ok_or_else(|| format!("--host requires a value\n{}", usage()))?;
+                        .ok_or_else(|| format!("--host requires a value\n{}", help_text()))?;
                 }
                 "--port" => {
                     let value = args
                         .next()
-                        .ok_or_else(|| format!("--port requires a value\n{}", usage()))?;
+                        .ok_or_else(|| format!("--port requires a value\n{}", help_text()))?;
                     cli.port = value
                         .parse()
                         .map_err(|error| format!("Invalid --port value {value:?}: {error}"))?;
@@ -91,22 +133,24 @@ impl Cli {
                 "--compat" => {
                     let value = args
                         .next()
-                        .ok_or_else(|| format!("--compat requires a value\n{}", usage()))?;
-                    cli.compat = CompatMode::from_name(&value)
-                        .ok_or_else(|| format!("Invalid --compat value {value:?}\n{}", usage()))?;
+                        .ok_or_else(|| format!("--compat requires a value\n{}", help_text()))?;
+                    cli.compat = CompatMode::from_name(&value).ok_or_else(|| {
+                        format!("Invalid --compat value {value:?}\n{}", help_text())
+                    })?;
                 }
                 "--db-path" => {
-                    cli.db_path = Some(
-                        args.next()
-                            .ok_or_else(|| format!("--db-path requires a value\n{}", usage()))?,
-                    );
+                    cli.db_path =
+                        Some(args.next().ok_or_else(|| {
+                            format!("--db-path requires a value\n{}", help_text())
+                        })?);
                 }
-                "--help" | "-h" => return Err(usage().to_string()),
-                other => return Err(format!("Unknown argument: {other}\n{}", usage())),
+                "--help" | "-h" => return Ok(Command::Help),
+                "--version" | "-V" => return Ok(Command::Version),
+                other => return Err(format!("Unknown argument: {other}\n{}", help_text())),
             }
         }
 
-        Ok(cli)
+        Ok(Command::Serve(cli))
     }
 }
 
@@ -121,8 +165,71 @@ impl Default for Cli {
     }
 }
 
-fn usage() -> &'static str {
-    "usage: rustdb-server serve --host 127.0.0.1 --port 8002 [--compat aws-sdk|fast-tests] [--db-path data.sqlite]"
+fn version_text() -> String {
+    format!(
+        "rustdb-server {}\nRepository: {REPOSITORY_URL}\nWebsite:    {WEBSITE_URL}",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+fn help_text() -> String {
+    format!(
+        "\
+RustDB {} by Ryzhov
+DynamoDB-compatible local test server
+
+Repository: {REPOSITORY_URL}
+Website:    {WEBSITE_URL}
+
+Usage:
+  rustdb-server [serve] [--host 127.0.0.1] [--port 8002] [--compat aws-sdk|fast-tests] [--db-path data.sqlite]
+  rustdb-server --help
+  rustdb-server --version
+
+Commands:
+  serve      Start the local DynamoDB-compatible HTTP server
+  help       Print this help
+  version    Print version and project links
+
+Options:
+  --host      Bind host, default 127.0.0.1
+  --port      Bind port, default 8002
+  --compat    Compatibility mode: aws-sdk or fast-tests
+  --db-path   Use persistent SQLite storage instead of memory
+",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+fn startup_banner(
+    actual_addr: std::net::SocketAddr,
+    storage: &str,
+    compat: CompatMode,
+    db_path: Option<&str>,
+) -> String {
+    let db_path = db_path
+        .map(|path| format!("\nDatabase:   {path}"))
+        .unwrap_or_default();
+    format!(
+        "\
+RustDB {} by Ryzhov
+DynamoDB-compatible local test server
+Repository: {REPOSITORY_URL}
+Website:    {WEBSITE_URL}
+Listening:  http://{actual_addr}
+Storage:    {storage}{db_path}
+Compat:     {}
+",
+        env!("CARGO_PKG_VERSION"),
+        compat_name(compat),
+    )
+}
+
+fn compat_name(compat: CompatMode) -> &'static str {
+    match compat {
+        CompatMode::AwsSdk => "aws-sdk",
+        CompatMode::FastTests => "fast-tests",
+    }
 }
 
 #[cfg(test)]
@@ -131,7 +238,7 @@ mod tests {
 
     #[test]
     fn parses_requested_cli_shape() {
-        let cli = Cli::parse([
+        let command = Command::parse([
             "serve".to_string(),
             "--host".to_string(),
             "127.0.0.1".to_string(),
@@ -145,26 +252,57 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            cli,
-            Cli {
+            command,
+            Command::Serve(Cli {
                 host: "127.0.0.1".to_string(),
                 port: 8002,
                 compat: CompatMode::FastTests,
                 db_path: Some("data.sqlite".to_string()),
-            }
+            })
         );
     }
 
     #[test]
     fn defaults_to_strict_local_sdk_mode() {
         assert_eq!(
-            Cli::parse(Vec::<String>::new()).unwrap(),
-            Cli {
+            Command::parse(Vec::<String>::new()).unwrap(),
+            Command::Serve(Cli {
                 host: "127.0.0.1".to_string(),
                 port: 8002,
                 compat: CompatMode::AwsSdk,
                 db_path: None,
-            }
+            })
         );
+    }
+
+    #[test]
+    fn parses_help_and_version_without_serving() {
+        assert_eq!(
+            Command::parse(["--help".to_string()]).unwrap(),
+            Command::Help
+        );
+        assert_eq!(
+            Command::parse(["serve".to_string(), "--help".to_string()]).unwrap(),
+            Command::Help
+        );
+        assert_eq!(
+            Command::parse(["--version".to_string()]).unwrap(),
+            Command::Version
+        );
+    }
+
+    #[test]
+    fn help_and_version_include_project_identity() {
+        let help = help_text();
+        assert!(help.contains("RustDB"));
+        assert!(help.contains("Ryzhov"));
+        assert!(help.contains(REPOSITORY_URL));
+        assert!(help.contains(WEBSITE_URL));
+        assert!(help.contains("rustdb-server --version"));
+
+        let version = version_text();
+        assert!(version.contains(env!("CARGO_PKG_VERSION")));
+        assert!(version.contains(REPOSITORY_URL));
+        assert!(version.contains(WEBSITE_URL));
     }
 }

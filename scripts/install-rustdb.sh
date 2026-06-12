@@ -28,5 +28,12 @@ cargo build --release -p rustdb-server
 
 cp target/release/rustdb-server "$BIN_DIR/rustdb-server"
 
+echo
+echo "RustDB installed successfully"
+echo "Repository: https://github.com/ryzhov-artem/rust_db"
+echo "Website:    https://www.ryzhov.website/"
+echo
+"$BIN_DIR/rustdb-server" --version
+echo
 echo "Installed: $BIN_DIR/rustdb-server"
-echo "Run: rustdb-server serve --host 127.0.0.1 --port 8002"
+echo "Run:       rustdb-server serve --host 127.0.0.1 --port 8002"
