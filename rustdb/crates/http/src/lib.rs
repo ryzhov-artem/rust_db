@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 use std::str;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Bytes;
@@ -15,6 +15,7 @@ use rustdb_protocol::{
 };
 use rustdb_storage::Storage;
 use tokio::net::TcpListener;
+use tokio::sync::Mutex;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 
@@ -177,15 +178,7 @@ where
         Err(error) => return error_response(error),
     };
 
-    let response = match state.engine.lock() {
-        Ok(mut engine) => engine.execute(request),
-        Err(_) => {
-            return error_response(ProtocolError::new(
-                ErrorKind::InternalServerError,
-                "Engine state lock was poisoned",
-            ));
-        }
-    };
+    let response = state.engine.lock().await.execute(request);
 
     match response {
         rustdb_protocol::Response::Error(error) => error_response(error),

@@ -11,7 +11,7 @@ rustdb-protocol = { path = "../protocol" }
 rustdb-engine = { path = "../engine" }
 rustdb-storage = { path = "../storage" }
 serde_json = "1"
-tokio = { version = "1", features = ["net"] }
+tokio = { version = "1", features = ["net", "sync"] }
 tower-http = { version = "0.6", features = ["cors", "trace"] }
 tracing = "0.1"
 
