@@ -664,6 +664,106 @@ mod tests {
     }
 
     #[test]
+    fn number_validation_uses_dynamodb_decimal_bounds() {
+        let mut engine = test_engine();
+        engine.execute(Request::CreateTable(user_table_with_numeric_sort()));
+
+        assert_eq!(
+            engine.execute(put_request(
+                "Users",
+                item([
+                    ("pk", AttributeValue::S("user#1".to_string())),
+                    (
+                        "sk",
+                        AttributeValue::N(
+                            "9.9999999999999999999999999999999999999e125".to_string(),
+                        ),
+                    ),
+                ]),
+            )),
+            Response::Empty
+        );
+        assert_eq!(
+            engine.execute(put_request(
+                "Users",
+                item([
+                    ("pk", AttributeValue::S("user#1".to_string())),
+                    ("sk", AttributeValue::N("1e-130".to_string())),
+                ]),
+            )),
+            Response::Empty
+        );
+
+        assert!(matches!(
+            engine.execute(put_request(
+                "Users",
+                item([
+                    ("pk", AttributeValue::S("user#1".to_string())),
+                    ("sk", AttributeValue::N("1e126".to_string())),
+                ]),
+            )),
+            Response::Error(error) if error.kind == ErrorKind::ValidationException
+                && error.message.contains("outside DynamoDB range")
+        ));
+
+        assert!(matches!(
+            engine.execute(put_request(
+                "Users",
+                item([
+                    ("pk", AttributeValue::S("user#1".to_string())),
+                    (
+                        "sk",
+                        AttributeValue::N("123456789012345678901234567890123456789".to_string()),
+                    ),
+                ]),
+            )),
+            Response::Error(error) if error.kind == ErrorKind::ValidationException
+                && error.message.contains("38 digits")
+        ));
+    }
+
+    #[test]
+    fn binary_keys_enforce_dynamodb_byte_limits() {
+        let mut engine = test_engine();
+        engine.execute(Request::CreateTable(binary_table_with_sort()));
+
+        assert_eq!(
+            engine.execute(put_request(
+                "Users",
+                item([
+                    ("pk", AttributeValue::B(vec![1; 64])),
+                    ("sk", AttributeValue::B(vec![2; 64])),
+                ]),
+            )),
+            Response::Empty
+        );
+
+        assert!(matches!(
+            engine.execute(put_request(
+                "Users",
+                item([
+                    ("pk", AttributeValue::B(vec![1; 2049])),
+                    ("sk", AttributeValue::B(vec![2; 64])),
+                ]),
+            )),
+            Response::Error(error) if error.kind == ErrorKind::ValidationException
+                && error.message.contains("2048 bytes")
+        ));
+
+        assert!(matches!(
+            engine.execute(put_request(
+                "Users",
+                item([
+                    ("pk", AttributeValue::B(vec![1; 64])),
+                    ("sk", AttributeValue::B(vec![2; 1025])),
+                ]),
+            )),
+            Response::Error(error) if error.kind == ErrorKind::ValidationException
+                && error.message.contains("1024 bytes")
+        ));
+    }
+
+    #[test]
     fn conditional_put_and_delete_use_existing_item_state() {
         let mut engine = test_engine();
         engine.execute(Request::CreateTable(user_table_without_sort()));
@@ -710,6 +810,47 @@ mod tests {
                 return_values: ReturnValues::AllOld,
             }),
             Response::Attributes(Some(old)) if old["name"] == AttributeValue::S("Ada".to_string())
+        ));
+    }
+
+    #[test]
+    fn string_keys_enforce_dynamodb_byte_limits() {
+        let mut engine = test_engine();
+        engine.execute(Request::CreateTable(user_table_with_sort()));
+
+        assert_eq!(
+            engine.execute(put_request(
+                "Users",
+                item([
+                    ("pk", AttributeValue::S("p".repeat(2048))),
+                    ("sk", AttributeValue::S("s".repeat(1024))),
+                ]),
+            )),
+            Response::Empty
+        );
+
+        assert!(matches!(
+            engine.execute(put_request(
+                "Users",
+                item([
+                    ("pk", AttributeValue::S("p".repeat(2049))),
+                    ("sk", AttributeValue::S("s".to_string())),
+                ]),
+            )),
+            Response::Error(error) if error.kind == ErrorKind::ValidationException
+                && error.message.contains("2048 bytes")
+        ));
+
+        assert!(matches!(
+            engine.execute(put_request(
+                "Users",
+                item([
+                    ("pk", AttributeValue::S("p".to_string())),
+                    ("sk", AttributeValue::S("s".repeat(1025))),
+                ]),
+            )),
+            Response::Error(error) if error.kind == ErrorKind::ValidationException
+                && error.message.contains("1024 bytes")
         ));
     }
 
@@ -786,6 +927,53 @@ mod tests {
             AttributeValue::Ss(vec!["keep".to_string()])
         );
         assert!(!stored.contains_key("stale"));
+    }
+
+    #[test]
+    fn numeric_expressions_use_exact_decimal_semantics() {
+        let mut engine = test_engine();
+        engine.execute(Request::CreateTable(user_table_without_sort()));
+        engine.execute(put_request(
+            "Users",
+            item([
+                ("pk", AttributeValue::S("user#1".to_string())),
+                ("visits", AttributeValue::N("0.1".to_string())),
+                ("score", AttributeValue::N("9007199254740993".to_string())),
+            ]),
+        ));
+
+        let mut expression = ExpressionContext::default();
+        expression
+            .values
+            .insert(":inc".to_string(), AttributeValue::N("0.2".to_string()));
+
+        assert!(matches!(
+            engine.execute(Request::UpdateItem(UpdateItemRequest {
+                table_name: "Users".to_string(),
+                key: item([("pk", AttributeValue::S("user#1".to_string()))]),
+                update_expression: "SET visits = visits + :inc".to_string(),
+                condition: None,
+                expression,
+                return_values: ReturnValues::AllNew,
+            })),
+            Response::Attributes(Some(updated)) if updated["visits"] == AttributeValue::N("0.3".to_string())
+        ));
+
+        let mut expression = ExpressionContext::default();
+        expression.values.insert(
+            ":rounded".to_string(),
+            AttributeValue::N("9007199254740992".to_string()),
+        );
+        assert!(matches!(
+            engine.execute(Request::DeleteItem {
+                table_name: "Users".to_string(),
+                key: item([("pk", AttributeValue::S("user#1".to_string()))]),
+                condition: Some("score = :rounded".to_string()),
+                expression,
+                return_values: ReturnValues::None,
+            }),
+            Response::Error(error) if error.kind == ErrorKind::ConditionalCheckFailedException
+        ));
     }
 
     #[test]
@@ -1656,6 +1844,18 @@ mod tests {
                 partition_key_type: KeyType::S,
                 sort_key: Some("sk".to_string()),
                 sort_key_type: Some(KeyType::N),
+            },
+        )
+    }
+
+    fn binary_table_with_sort() -> TableDefinition {
+        TableDefinition::active(
+            "Users",
+            KeySchema {
+                partition_key: "pk".to_string(),
+                partition_key_type: KeyType::B,
+                sort_key: Some("sk".to_string()),
+                sort_key_type: Some(KeyType::B),
             },
         )
     }

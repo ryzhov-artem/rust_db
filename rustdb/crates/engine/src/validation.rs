@@ -1,13 +1,29 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rustdb_protocol::{
-    AttributeMap, AttributeValue, ErrorKind, Key, KeySchema, KeyType, ProtocolError, QueryRequest,
-    ReadOptions, Select, SortCondition, TableDefinition,
+    AttributeMap, AttributeValue, DynamoNumber, ErrorKind, Key, KeySchema, KeyType, ProtocolError,
+    QueryRequest, ReadOptions, Select, SortCondition, TableDefinition,
 };
 use rustdb_storage::SortKeyCondition;
 
 const MAX_ITEM_SIZE_BYTES: usize = 400 * 1024;
-const MAX_NUMBER_DIGITS: usize = 38;
+const MAX_PARTITION_KEY_BYTES: usize = 2048;
+const MAX_SORT_KEY_BYTES: usize = 1024;
+
+#[derive(Clone, Copy)]
+enum KeyRole {
+    Partition,
+    Sort,
+}
+
+impl KeyRole {
+    fn max_len(self) -> usize {
+        match self {
+            Self::Partition => MAX_PARTITION_KEY_BYTES,
+            Self::Sort => MAX_SORT_KEY_BYTES,
+        }
+    }
+}
 
 pub(crate) struct ValidatedQuery {
     pub partition: AttributeValue,
@@ -105,6 +121,7 @@ pub(crate) fn validate_query(
         &key_schema.partition_key,
         &query.key_condition.partition_value,
         &key_schema.partition_key_type,
+        KeyRole::Partition,
     )?;
 
     let sort_condition = match (
@@ -208,11 +225,12 @@ fn validate_secondary_index_item_keys(
             &index.key_schema.partition_key,
             &index.key_schema.partition_key_type,
             item,
+            KeyRole::Partition,
         )?;
         if let (Some(sort_key), Some(sort_type)) =
             (&index.key_schema.sort_key, &index.key_schema.sort_key_type)
         {
-            validate_optional_index_key(sort_key, sort_type, item)?;
+            validate_optional_index_key(sort_key, sort_type, item, KeyRole::Sort)?;
         }
     }
     Ok(())
@@ -222,9 +240,10 @@ fn validate_optional_index_key(
     name: &str,
     key_type: &KeyType,
     item: &AttributeMap,
+    role: KeyRole,
 ) -> Result<(), ProtocolError> {
     if let Some(value) = item.get(name) {
-        validate_key_value(name, value, key_type)?;
+        validate_key_value(name, value, key_type, role)?;
     }
     Ok(())
 }
@@ -236,7 +255,7 @@ fn validate_sort_condition(
 ) -> Result<SortKeyCondition, ProtocolError> {
     match condition {
         SortCondition::Equal(value) => {
-            validate_key_value(name, &value, key_type)?;
+            validate_key_value(name, &value, key_type, KeyRole::Sort)?;
             Ok(SortKeyCondition::Equal(value))
         }
         SortCondition::BeginsWith(value) => {
@@ -251,12 +270,12 @@ fn validate_sort_condition(
                     ));
                 }
             }
-            validate_key_value(name, &value, key_type)?;
+            validate_key_value(name, &value, key_type, KeyRole::Sort)?;
             Ok(SortKeyCondition::BeginsWith(value))
         }
         SortCondition::Between { lower, upper } => {
-            validate_key_value(name, &lower, key_type)?;
-            validate_key_value(name, &upper, key_type)?;
+            validate_key_value(name, &lower, key_type, KeyRole::Sort)?;
+            validate_key_value(name, &upper, key_type, KeyRole::Sort)?;
             Ok(SortKeyCondition::Between { lower, upper })
         }
     }
@@ -285,7 +304,12 @@ fn extract_key_from_attrs(
             format!("Missing partition key attribute: {}", schema.partition_key),
         )
     })?;
-    validate_key_value(&schema.partition_key, partition, &schema.partition_key_type)?;
+    validate_key_value(
+        &schema.partition_key,
+        partition,
+        &schema.partition_key_type,
+        KeyRole::Partition,
+    )?;
 
     let sort = match (&schema.sort_key, &schema.sort_key_type) {
         (Some(sort_name), Some(sort_type)) => {
@@ -295,7 +319,7 @@ fn extract_key_from_attrs(
                     format!("Missing sort key attribute: {sort_name}"),
                 )
             })?;
-            validate_key_value(sort_name, value, sort_type)?;
+            validate_key_value(sort_name, value, sort_type, KeyRole::Sort)?;
             Some(value.clone())
         }
         _ => None,
@@ -308,6 +332,7 @@ fn validate_key_value(
     name: &str,
     value: &AttributeValue,
     expected: &KeyType,
+    role: KeyRole,
 ) -> Result<(), ProtocolError> {
     match (expected, value) {
         (KeyType::S, AttributeValue::S(value)) => {
@@ -316,12 +341,14 @@ fn validate_key_value(
                     "Key attribute {name} must not be an empty string"
                 ));
             }
+            validate_key_len(name, value.len(), role)?;
         }
         (KeyType::N, AttributeValue::N(value)) => validate_number(value)?,
         (KeyType::B, AttributeValue::B(value)) => {
             if value.is_empty() {
                 return validation_error(format!("Key attribute {name} must not be empty binary"));
             }
+            validate_key_len(name, value.len(), role)?;
         }
         _ => {
             return validation_error(format!(
@@ -381,20 +408,15 @@ where
 }
 
 fn validate_number(value: &str) -> Result<(), ProtocolError> {
-    if value.trim().is_empty() {
-        return validation_error("Number attributes must not be empty");
-    }
-    if value.chars().filter(|ch| ch.is_ascii_digit()).count() > MAX_NUMBER_DIGITS {
-        return validation_error("Number attributes may contain at most 38 digits of precision");
-    }
-    let parsed = value.parse::<f64>().map_err(|_| {
-        ProtocolError::new(
-            ErrorKind::ValidationException,
-            format!("Invalid number attribute: {value}"),
-        )
-    })?;
-    if !parsed.is_finite() {
-        return validation_error(format!("Invalid number attribute: {value}"));
+    DynamoNumber::parse(value).map(|_| ())
+}
+
+fn validate_key_len(name: &str, len: usize, role: KeyRole) -> Result<(), ProtocolError> {
+    let max_len = role.max_len();
+    if len > max_len {
+        return validation_error(format!(
+            "Key attribute {name} exceeds maximum length of {max_len} bytes"
+        ));
     }
     Ok(())
 }

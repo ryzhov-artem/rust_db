@@ -60,6 +60,17 @@ where
     let fetched = storage.get_item("Items", &key).unwrap().output.unwrap();
     assert_eq!(fetched["name"], AttributeValue::S("two".to_string()));
 
+    let equivalent_key = Key::new(
+        AttributeValue::S("user#1".to_string()),
+        Some(AttributeValue::N("1e1".to_string())),
+    );
+    let fetched = storage
+        .get_item("Items", &equivalent_key)
+        .unwrap()
+        .output
+        .unwrap();
+    assert_eq!(fetched["name"], AttributeValue::S("ten".to_string()));
+
     let page = storage.scan("Items", None, None, Some(2)).unwrap().output;
     assert_eq!(page.items.len(), 2);
     assert_eq!(page.scanned_count, 2);

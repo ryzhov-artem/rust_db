@@ -1,7 +1,9 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use rustdb_protocol::{AttributeMap, AttributeValue, ErrorKind, ExpressionContext, ProtocolError};
+use rustdb_protocol::{
+    AttributeMap, AttributeValue, DynamoNumber, ErrorKind, ExpressionContext, ProtocolError,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Path {
@@ -292,26 +294,14 @@ fn number_arithmetic(
     let (AttributeValue::N(left), AttributeValue::N(right)) = (left, right) else {
         return validation_error("Arithmetic update expressions require Number operands");
     };
-    let left = left.parse::<f64>().map_err(|_| {
-        ProtocolError::new(ErrorKind::ValidationException, "Invalid number operand")
-    })?;
-    let right = right.parse::<f64>().map_err(|_| {
-        ProtocolError::new(ErrorKind::ValidationException, "Invalid number operand")
-    })?;
+    let left = DynamoNumber::parse(&left)?;
+    let right = DynamoNumber::parse(&right)?;
     let value = if op == '+' {
-        left + right
+        left.add(&right)?
     } else {
-        left - right
+        left.sub(&right)?
     };
-    Ok(AttributeValue::N(format_number(value)))
-}
-
-fn format_number(value: f64) -> String {
-    if value.fract() == 0.0 {
-        format!("{}", value as i64)
-    } else {
-        value.to_string()
-    }
+    Ok(AttributeValue::N(value.to_plain_string()))
 }
 
 fn add_value(
@@ -1176,9 +1166,9 @@ fn compare_attr(left: &AttributeValue, right: &AttributeValue) -> Option<Orderin
         (AttributeValue::S(left), AttributeValue::S(right)) => Some(left.cmp(right)),
         (AttributeValue::B(left), AttributeValue::B(right)) => Some(left.cmp(right)),
         (AttributeValue::N(left), AttributeValue::N(right)) => {
-            let left = left.parse::<f64>().ok()?;
-            let right = right.parse::<f64>().ok()?;
-            left.partial_cmp(&right)
+            let left = DynamoNumber::parse(left).ok()?;
+            let right = DynamoNumber::parse(right).ok()?;
+            Some(left.cmp(&right))
         }
         _ => None,
     }

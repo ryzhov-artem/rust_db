@@ -1,9 +1,8 @@
-use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use rustdb_protocol::{
-    AttributeMap, AttributeValue, ErrorKind, IndexProjection, Key, KeySchema, ProtocolError,
-    SecondaryIndexDefinition, TableDefinition,
+    AttributeMap, AttributeValue, DynamoNumber, ErrorKind, IndexProjection, Key, KeySchema,
+    ProtocolError, SecondaryIndexDefinition, TableDefinition,
 };
 use rustdb_storage::{OperationResult, ReadPage, SortKeyCondition, Storage, StorageResult};
 
@@ -484,7 +483,7 @@ impl TryFrom<&Key> for CanonicalKey {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum CanonicalAttribute {
     S(String),
-    N(CanonicalNumber),
+    N(DynamoNumber),
     B(Vec<u8>),
 }
 
@@ -494,117 +493,10 @@ impl TryFrom<&AttributeValue> for CanonicalAttribute {
     fn try_from(value: &AttributeValue) -> Result<Self, Self::Error> {
         match value {
             AttributeValue::S(value) => Ok(Self::S(value.clone())),
-            AttributeValue::N(value) => Ok(Self::N(CanonicalNumber::parse(value)?)),
+            AttributeValue::N(value) => Ok(Self::N(DynamoNumber::parse(value)?)),
             AttributeValue::B(value) => Ok(Self::B(value.clone())),
             _ => Err(invalid_key_type()),
         }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CanonicalNumber {
-    sign: i8,
-    int: String,
-    frac: String,
-}
-
-impl CanonicalNumber {
-    fn parse(value: &str) -> Result<Self, ProtocolError> {
-        let value = value.trim();
-        let (negative, value) = match value.strip_prefix('-') {
-            Some(value) => (true, value),
-            None => (false, value.strip_prefix('+').unwrap_or(value)),
-        };
-        let (mantissa, exponent) = match value.find(['e', 'E']) {
-            Some(index) => {
-                let exponent = value[index + 1..]
-                    .parse::<i64>()
-                    .map_err(|_| invalid_key_type())?;
-                (&value[..index], exponent)
-            }
-            None => (value, 0),
-        };
-        let (whole, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-        let digits = format!("{whole}{frac}");
-        if digits.is_empty() || !digits.chars().all(|ch| ch.is_ascii_digit()) {
-            return Err(invalid_key_type());
-        }
-        if digits.chars().all(|ch| ch == '0') {
-            return Ok(Self {
-                sign: 0,
-                int: "0".to_string(),
-                frac: String::new(),
-            });
-        }
-
-        let decimal_pos = whole.len() as i64 + exponent;
-        let (mut int, mut frac) = if decimal_pos <= 0 {
-            (
-                "0".to_string(),
-                format!("{}{}", "0".repeat((-decimal_pos) as usize), digits),
-            )
-        } else if decimal_pos as usize >= digits.len() {
-            (
-                format!(
-                    "{}{}",
-                    digits,
-                    "0".repeat(decimal_pos as usize - digits.len())
-                ),
-                String::new(),
-            )
-        } else {
-            let index = decimal_pos as usize;
-            (digits[..index].to_string(), digits[index..].to_string())
-        };
-
-        int = int.trim_start_matches('0').to_string();
-        if int.is_empty() {
-            int = "0".to_string();
-        }
-        while frac.ends_with('0') {
-            frac.pop();
-        }
-
-        let sign = if int == "0" && frac.is_empty() {
-            0
-        } else if negative {
-            -1
-        } else {
-            1
-        };
-
-        Ok(Self { sign, int, frac })
-    }
-
-    fn cmp_abs(&self, other: &Self) -> Ordering {
-        self.int
-            .len()
-            .cmp(&other.int.len())
-            .then_with(|| self.int.cmp(&other.int))
-            .then_with(|| {
-                let max_len = self.frac.len().max(other.frac.len());
-                let mut left = self.frac.clone();
-                let mut right = other.frac.clone();
-                left.extend(std::iter::repeat_n('0', max_len - left.len()));
-                right.extend(std::iter::repeat_n('0', max_len - right.len()));
-                left.cmp(&right)
-            })
-    }
-}
-
-impl Ord for CanonicalNumber {
-    fn cmp(&self, other: &Self) -> Ordering {
-        match self.sign.cmp(&other.sign) {
-            Ordering::Equal if self.sign < 0 => other.cmp_abs(self),
-            Ordering::Equal => self.cmp_abs(other),
-            ordering => ordering,
-        }
-    }
-}
-
-impl PartialOrd for CanonicalNumber {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
     }
 }
 
