@@ -3,7 +3,7 @@ use std::error::Error;
 use std::process::ExitCode;
 
 use rustdb_engine::Engine;
-use rustdb_http::{CompatMode, HttpConfig, local_addr, serve};
+use rustdb_http::{CompatMode, HttpConfig, local_addr, serve, serve_serial};
 use rustdb_storage_memory::MemoryStorage;
 use rustdb_storage_sqlite::SqliteStorage;
 use tokio::net::TcpListener;
@@ -49,14 +49,14 @@ async fn serve_command(cli: Cli) -> Result<(), Box<dyn Error>> {
             "{}",
             startup_banner(actual_addr, "sqlite", cli.compat, Some(db_path))
         );
-        let engine = Engine::new(SqliteStorage::open(&db_path)?);
+        let engine = Engine::new(SqliteStorage::open(db_path)?);
         tracing::info!(
             %actual_addr,
             compat = ?cli.compat,
             db_path,
             "rustdb-server listening with sqlite storage"
         );
-        serve(listener, engine, config).await?;
+        serve_serial(listener, engine, config).await?;
     } else {
         println!(
             "{}",

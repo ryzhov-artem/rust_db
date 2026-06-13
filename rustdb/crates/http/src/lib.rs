@@ -9,13 +9,13 @@ use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response as HttpResponse};
 use axum::routing::get;
-use rustdb_engine::Engine;
+use rustdb_engine::{AccessMode, Engine, request_access_mode};
 use rustdb_protocol::{
     ErrorKind, OperationName, ProtocolError, Target, decode_request, encode_response,
 };
 use rustdb_storage::Storage;
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 
@@ -90,6 +90,11 @@ pub fn route_target(head: &HttpRequestHead) -> Result<RoutedTarget, OperationNam
 }
 
 struct AppState<S> {
+    engine: Arc<RwLock<Engine<S>>>,
+    config: HttpConfig,
+}
+
+struct SerialAppState<S> {
     engine: Arc<Mutex<Engine<S>>>,
     config: HttpConfig,
 }
@@ -103,17 +108,47 @@ impl<S> Clone for AppState<S> {
     }
 }
 
+impl<S> Clone for SerialAppState<S> {
+    fn clone(&self) -> Self {
+        Self {
+            engine: Arc::clone(&self.engine),
+            config: self.config,
+        }
+    }
+}
+
 pub fn router<S>(engine: Engine<S>, config: HttpConfig) -> Router
 where
-    S: Storage + Send + 'static,
+    S: Storage + Send + Sync + 'static,
 {
     let state = AppState {
-        engine: Arc::new(Mutex::new(engine)),
+        engine: Arc::new(RwLock::new(engine)),
         config,
     };
 
     Router::new()
         .route("/", get(health).post(dynamodb).options(preflight))
+        .layer(
+            CorsLayer::new()
+                .allow_origin(Any)
+                .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+                .allow_headers(Any),
+        )
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
+
+pub fn serial_router<S>(engine: Engine<S>, config: HttpConfig) -> Router
+where
+    S: Storage + Send + 'static,
+{
+    let state = SerialAppState {
+        engine: Arc::new(Mutex::new(engine)),
+        config,
+    };
+
+    Router::new()
+        .route("/", get(health).post(dynamodb_serial).options(preflight))
         .layer(
             CorsLayer::new()
                 .allow_origin(Any)
@@ -130,9 +165,20 @@ pub async fn serve<S>(
     config: HttpConfig,
 ) -> std::io::Result<()>
 where
-    S: Storage + Send + 'static,
+    S: Storage + Send + Sync + 'static,
 {
     axum::serve(listener, router(engine, config)).await
+}
+
+pub async fn serve_serial<S>(
+    listener: TcpListener,
+    engine: Engine<S>,
+    config: HttpConfig,
+) -> std::io::Result<()>
+where
+    S: Storage + Send + 'static,
+{
+    axum::serve(listener, serial_router(engine, config)).await
 }
 
 async fn health() -> HttpResponse {
@@ -158,23 +204,32 @@ async fn dynamodb<S>(
 where
     S: Storage + Send + 'static,
 {
-    let operation = match validate_request_head(&headers, state.config) {
-        Ok(operation) => operation,
+    let (operation, request) = match decode_http_request(&headers, &body, state.config) {
+        Ok(value) => value,
         Err(error) => return error_response(error),
     };
 
-    let body = match str::from_utf8(&body) {
-        Ok(body) => body,
-        Err(error) => {
-            return error_response(ProtocolError::new(
-                ErrorKind::SerializationException,
-                format!("Request body must be UTF-8 JSON: {error}"),
-            ));
-        }
+    let response = match request_access_mode(&request) {
+        AccessMode::ReadOnly => state.engine.read().await.execute_read(request),
+        AccessMode::WriteExclusive => state.engine.write().await.execute_write(request),
     };
 
-    let request = match decode_request(&operation, body) {
-        Ok(request) => request,
+    match response {
+        rustdb_protocol::Response::Error(error) => error_response(error),
+        response => json_response(StatusCode::OK, encode_response(&operation, &response)),
+    }
+}
+
+async fn dynamodb_serial<S>(
+    State(state): State<SerialAppState<S>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> HttpResponse
+where
+    S: Storage + Send + 'static,
+{
+    let (operation, request) = match decode_http_request(&headers, &body, state.config) {
+        Ok(value) => value,
         Err(error) => return error_response(error),
     };
 
@@ -184,6 +239,22 @@ where
         rustdb_protocol::Response::Error(error) => error_response(error),
         response => json_response(StatusCode::OK, encode_response(&operation, &response)),
     }
+}
+
+fn decode_http_request(
+    headers: &HeaderMap,
+    body: &[u8],
+    config: HttpConfig,
+) -> Result<(OperationName, rustdb_protocol::Request), ProtocolError> {
+    let operation = validate_request_head(headers, config)?;
+    let body = str::from_utf8(body).map_err(|error| {
+        ProtocolError::new(
+            ErrorKind::SerializationException,
+            format!("Request body must be UTF-8 JSON: {error}"),
+        )
+    })?;
+    let request = decode_request(&operation, body)?;
+    Ok((operation, request))
 }
 
 fn validate_request_head(
@@ -311,7 +382,16 @@ pub fn local_addr(host: &str, port: u16) -> Result<SocketAddr, std::net::AddrPar
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration as StdDuration, Instant};
 
+    use rustdb_protocol::{
+        AttributeMap, AttributeValue, ErrorKind, Key, KeySchema, KeyType, ProtocolError,
+        TableDefinition,
+    };
+    use rustdb_storage::{OperationResult, ReadPage, SortKeyCondition, Storage, StorageResult};
     use rustdb_storage_memory::MemoryStorage;
     use serde_json::{Value, json};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -870,10 +950,109 @@ mod tests {
         server.abort();
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn read_only_requests_share_the_http_read_lock() {
+        let storage = ConcurrentReadStorage::new();
+        let observed = Arc::clone(&storage.observed);
+        let (addr, server) = spawn_server_with_storage(storage, HttpConfig::fast_tests()).await;
+        let body = json!({"TableName": "Users", "Key": {"pk": {"S": "user#1"}}}).to_string();
+
+        let first = post(&addr, "GetItem", &body, DYNAMODB_JSON_CONTENT_TYPE, false);
+        let second = post(&addr, "GetItem", &body, DYNAMODB_JSON_CONTENT_TYPE, false);
+        let (first, second) = timeout(Duration::from_secs(3), async {
+            tokio::join!(first, second)
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(first.status, 200);
+        assert_eq!(second.status, 200);
+        assert_eq!(first.json()["Item"]["name"]["S"], "Ada");
+        assert_eq!(second.json()["Item"]["name"]["S"], "Ada");
+        assert_eq!(observed.max_active.load(Ordering::SeqCst), 2);
+
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn write_requests_hold_the_exclusive_http_lock() {
+        let storage = WriteBlockingStorage::new();
+        let observed = Arc::clone(&storage.observed);
+        let (addr, server) = spawn_server_with_storage(storage, HttpConfig::fast_tests()).await;
+        let put_body = json!({
+            "TableName": "Users",
+            "Item": {
+                "pk": {"S": "user#1"},
+                "name": {"S": "Ada"}
+            }
+        })
+        .to_string();
+        let get_body = json!({"TableName": "Users", "Key": {"pk": {"S": "user#1"}}}).to_string();
+
+        let put = tokio::spawn({
+            let addr = addr;
+            async move {
+                post(
+                    &addr,
+                    "PutItem",
+                    &put_body,
+                    DYNAMODB_JSON_CONTENT_TYPE,
+                    false,
+                )
+                .await
+            }
+        });
+
+        timeout(Duration::from_secs(2), async {
+            while !observed.write_active.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let get = tokio::spawn({
+            let addr = addr;
+            async move {
+                post(
+                    &addr,
+                    "GetItem",
+                    &get_body,
+                    DYNAMODB_JSON_CONTENT_TYPE,
+                    false,
+                )
+                .await
+            }
+        });
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!observed.read_entered_during_write.load(Ordering::SeqCst));
+
+        observed.release_write.store(true, Ordering::SeqCst);
+        let put = timeout(Duration::from_secs(2), put).await.unwrap().unwrap();
+        let get = timeout(Duration::from_secs(2), get).await.unwrap().unwrap();
+
+        assert_eq!(put.status, 200);
+        assert_eq!(get.status, 200);
+        assert!(!observed.read_entered_during_write.load(Ordering::SeqCst));
+
+        server.abort();
+    }
+
     async fn spawn_server(config: HttpConfig) -> (SocketAddr, JoinHandle<()>) {
+        spawn_server_with_storage(MemoryStorage::new(), config).await
+    }
+
+    async fn spawn_server_with_storage<S>(
+        storage: S,
+        config: HttpConfig,
+    ) -> (SocketAddr, JoinHandle<()>)
+    where
+        S: Storage + Send + Sync + 'static,
+    {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let engine = Engine::new(MemoryStorage::new());
+        let engine = Engine::new(storage);
         let server = tokio::spawn(async move {
             serve(listener, engine, config).await.unwrap();
         });
@@ -995,5 +1174,270 @@ mod tests {
             content_type.starts_with(DYNAMODB_JSON_CONTENT_TYPE),
             "unexpected content-type: {content_type}"
         );
+    }
+
+    #[derive(Debug, Clone)]
+    struct ConcurrentReadStorage {
+        observed: Arc<ReadConcurrency>,
+    }
+
+    #[derive(Debug, Default)]
+    struct ReadConcurrency {
+        active: AtomicUsize,
+        max_active: AtomicUsize,
+    }
+
+    impl ConcurrentReadStorage {
+        fn new() -> Self {
+            Self {
+                observed: Arc::new(ReadConcurrency::default()),
+            }
+        }
+
+        fn unsupported<T>(&self, operation: &str) -> StorageResult<T> {
+            Err(ProtocolError::new(
+                ErrorKind::ValidationException,
+                format!("{operation} is not supported by test storage"),
+            ))
+        }
+    }
+
+    impl Storage for ConcurrentReadStorage {
+        fn create_table(&mut self, _definition: TableDefinition) -> StorageResult<()> {
+            self.unsupported("create_table")
+        }
+
+        fn table_metadata(&self, table_name: &str) -> StorageResult<TableDefinition> {
+            Ok(OperationResult::new(TableDefinition::active(
+                table_name,
+                KeySchema {
+                    partition_key: "pk".to_string(),
+                    partition_key_type: KeyType::S,
+                    sort_key: None,
+                    sort_key_type: None,
+                },
+            )))
+        }
+
+        fn list_tables(&self) -> StorageResult<Vec<String>> {
+            Ok(OperationResult::new(vec!["Users".to_string()]))
+        }
+
+        fn delete_table(&mut self, _table_name: &str) -> StorageResult<TableDefinition> {
+            self.unsupported("delete_table")
+        }
+
+        fn put_item(
+            &mut self,
+            _table_name: &str,
+            _key: Key,
+            _item: AttributeMap,
+        ) -> StorageResult<()> {
+            self.unsupported("put_item")
+        }
+
+        fn get_item(&self, _table_name: &str, _key: &Key) -> StorageResult<Option<AttributeMap>> {
+            let active = self.observed.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.observed.max_active.fetch_max(active, Ordering::SeqCst);
+
+            let started = Instant::now();
+            while self.observed.active.load(Ordering::SeqCst) < 2
+                && started.elapsed() < StdDuration::from_millis(500)
+            {
+                std::thread::sleep(StdDuration::from_millis(5));
+            }
+
+            let mut item = AttributeMap::new();
+            item.insert("pk".to_string(), AttributeValue::S("user#1".to_string()));
+            item.insert("name".to_string(), AttributeValue::S("Ada".to_string()));
+
+            self.observed.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(OperationResult::new(Some(item)))
+        }
+
+        fn delete_item(
+            &mut self,
+            _table_name: &str,
+            _key: &Key,
+        ) -> StorageResult<Option<AttributeMap>> {
+            self.unsupported("delete_item")
+        }
+
+        fn scan(
+            &self,
+            _table_name: &str,
+            _index_name: Option<&str>,
+            _exclusive_start_key: Option<&Key>,
+            _limit: Option<usize>,
+        ) -> StorageResult<ReadPage> {
+            Ok(OperationResult::new(ReadPage {
+                items: Vec::new(),
+                scanned_count: 0,
+                last_evaluated_key: None,
+            }))
+        }
+
+        fn query(
+            &self,
+            _table_name: &str,
+            _index_name: Option<&str>,
+            _partition: &AttributeValue,
+            _sort_condition: Option<&SortKeyCondition>,
+            _scan_index_forward: bool,
+            _exclusive_start_key: Option<&Key>,
+            _limit: Option<usize>,
+        ) -> StorageResult<ReadPage> {
+            Ok(OperationResult::new(ReadPage {
+                items: Vec::new(),
+                scanned_count: 0,
+                last_evaluated_key: None,
+            }))
+        }
+
+        fn reset_storage(&mut self) -> StorageResult<()> {
+            self.unsupported("reset_storage")
+        }
+
+        fn snapshot_storage(&self, _path: &Path) -> StorageResult<()> {
+            self.unsupported("snapshot_storage")
+        }
+
+        fn restore_storage(&mut self, _path: &Path) -> StorageResult<()> {
+            self.unsupported("restore_storage")
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct WriteBlockingStorage {
+        observed: Arc<WriteExclusion>,
+    }
+
+    #[derive(Debug, Default)]
+    struct WriteExclusion {
+        write_active: AtomicBool,
+        release_write: AtomicBool,
+        read_entered_during_write: AtomicBool,
+    }
+
+    impl WriteBlockingStorage {
+        fn new() -> Self {
+            Self {
+                observed: Arc::new(WriteExclusion::default()),
+            }
+        }
+
+        fn unsupported<T>(&self, operation: &str) -> StorageResult<T> {
+            Err(ProtocolError::new(
+                ErrorKind::ValidationException,
+                format!("{operation} is not supported by test storage"),
+            ))
+        }
+    }
+
+    impl Storage for WriteBlockingStorage {
+        fn create_table(&mut self, _definition: TableDefinition) -> StorageResult<()> {
+            self.unsupported("create_table")
+        }
+
+        fn table_metadata(&self, table_name: &str) -> StorageResult<TableDefinition> {
+            Ok(OperationResult::new(TableDefinition::active(
+                table_name,
+                KeySchema {
+                    partition_key: "pk".to_string(),
+                    partition_key_type: KeyType::S,
+                    sort_key: None,
+                    sort_key_type: None,
+                },
+            )))
+        }
+
+        fn list_tables(&self) -> StorageResult<Vec<String>> {
+            Ok(OperationResult::new(vec!["Users".to_string()]))
+        }
+
+        fn delete_table(&mut self, _table_name: &str) -> StorageResult<TableDefinition> {
+            self.unsupported("delete_table")
+        }
+
+        fn put_item(
+            &mut self,
+            _table_name: &str,
+            _key: Key,
+            _item: AttributeMap,
+        ) -> StorageResult<()> {
+            self.observed.write_active.store(true, Ordering::SeqCst);
+            let started = Instant::now();
+            while !self.observed.release_write.load(Ordering::SeqCst)
+                && started.elapsed() < StdDuration::from_secs(2)
+            {
+                std::thread::sleep(StdDuration::from_millis(5));
+            }
+            self.observed.write_active.store(false, Ordering::SeqCst);
+            Ok(OperationResult::new(()))
+        }
+
+        fn get_item(&self, _table_name: &str, _key: &Key) -> StorageResult<Option<AttributeMap>> {
+            if self.observed.write_active.load(Ordering::SeqCst) {
+                self.observed
+                    .read_entered_during_write
+                    .store(true, Ordering::SeqCst);
+            }
+
+            let mut item = AttributeMap::new();
+            item.insert("pk".to_string(), AttributeValue::S("user#1".to_string()));
+            item.insert("name".to_string(), AttributeValue::S("Ada".to_string()));
+            Ok(OperationResult::new(Some(item)))
+        }
+
+        fn delete_item(
+            &mut self,
+            _table_name: &str,
+            _key: &Key,
+        ) -> StorageResult<Option<AttributeMap>> {
+            self.unsupported("delete_item")
+        }
+
+        fn scan(
+            &self,
+            _table_name: &str,
+            _index_name: Option<&str>,
+            _exclusive_start_key: Option<&Key>,
+            _limit: Option<usize>,
+        ) -> StorageResult<ReadPage> {
+            Ok(OperationResult::new(ReadPage {
+                items: Vec::new(),
+                scanned_count: 0,
+                last_evaluated_key: None,
+            }))
+        }
+
+        fn query(
+            &self,
+            _table_name: &str,
+            _index_name: Option<&str>,
+            _partition: &AttributeValue,
+            _sort_condition: Option<&SortKeyCondition>,
+            _scan_index_forward: bool,
+            _exclusive_start_key: Option<&Key>,
+            _limit: Option<usize>,
+        ) -> StorageResult<ReadPage> {
+            Ok(OperationResult::new(ReadPage {
+                items: Vec::new(),
+                scanned_count: 0,
+                last_evaluated_key: None,
+            }))
+        }
+
+        fn reset_storage(&mut self) -> StorageResult<()> {
+            self.unsupported("reset_storage")
+        }
+
+        fn snapshot_storage(&self, _path: &Path) -> StorageResult<()> {
+            self.unsupported("snapshot_storage")
+        }
+
+        fn restore_storage(&mut self, _path: &Path) -> StorageResult<()> {
+            self.unsupported("restore_storage")
+        }
     }
 }

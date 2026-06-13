@@ -1,5 +1,5 @@
 use rustdb_protocol::{
-    AttributeMap, Key, ProtocolError, Request, Response, ReturnValues, TableDefinition,
+    AttributeMap, ErrorKind, Key, ProtocolError, Request, Response, ReturnValues, TableDefinition,
     UpdateItemRequest,
 };
 use rustdb_storage::Storage;
@@ -59,6 +59,17 @@ pub fn request_access_mode(request: &Request) -> AccessMode {
     }
 }
 
+fn access_mode_error(request: Request, expected: AccessMode) -> Response {
+    Response::Error(ProtocolError::new(
+        ErrorKind::InternalServerError,
+        format!(
+            "Internal access-mode mismatch: request is {:?}, but {:?} execution was requested",
+            request_access_mode(&request),
+            expected
+        ),
+    ))
+}
+
 impl<S> Engine<S>
 where
     S: Storage,
@@ -85,10 +96,14 @@ where
     }
 
     pub fn execute(&mut self, request: Request) -> Response {
+        match request_access_mode(&request) {
+            AccessMode::ReadOnly => self.execute_read(request),
+            AccessMode::WriteExclusive => self.execute_write(request),
+        }
+    }
+
+    pub fn execute_read(&self, request: Request) -> Response {
         match request {
-            Request::CreateTable(definition) => {
-                create_table::execute_create_table(&mut self.storage, definition)
-            }
             Request::DescribeTable { table_name } => self
                 .storage
                 .table_metadata(&table_name)
@@ -99,50 +114,12 @@ where
                 .list_tables()
                 .map(|result| Response::TableNames(result.output))
                 .unwrap_or_else(Response::Error),
-            Request::DeleteTable { table_name } => self
-                .storage
-                .delete_table(&table_name)
-                .map(|result| Response::TableDescription(result.output))
-                .unwrap_or_else(Response::Error),
-            Request::PutItem {
-                table_name,
-                item,
-                condition,
-                expression,
-                return_values,
-            } => self.execute_put_item_recorded(
-                table_name,
-                item,
-                condition,
-                expression,
-                return_values,
-            ),
             Request::GetItem { table_name, key } => {
                 item::execute_get_item(&self.storage, table_name, key)
             }
-            Request::DeleteItem {
-                table_name,
-                key,
-                condition,
-                expression,
-                return_values,
-            } => self.execute_delete_item_recorded(
-                table_name,
-                key,
-                condition,
-                expression,
-                return_values,
-            ),
-            Request::UpdateItem(request) => self.execute_update_item_recorded(request),
             Request::BatchGetItem(request) => batch::execute_batch_get(&self.storage, request),
-            Request::BatchWriteItem(request) => {
-                batch::execute_batch_write(&mut self.storage, request)
-            }
             Request::TransactGetItems(request) => {
                 batch::execute_transact_get(&self.storage, request)
-            }
-            Request::TransactWriteItems(request) => {
-                batch::execute_transact_write(&mut self.storage, request)
             }
             Request::ListStreams { table_name } => self
                 .streams
@@ -163,13 +140,68 @@ where
                 .streams
                 .records(shard_iterator, limit)
                 .unwrap_or_else(Response::Error),
-            Request::UpdateTimeToLive(request) => self
-                .ttl
-                .update(&self.storage, request)
-                .unwrap_or_else(Response::Error),
             Request::DescribeTimeToLive { table_name } => self
                 .ttl
                 .describe(&self.storage, table_name)
+                .unwrap_or_else(Response::Error),
+            Request::SnapshotDatabase { path } => {
+                utilities::snapshot_database(&self.storage, path).unwrap_or_else(Response::Error)
+            }
+            Request::Scan {
+                table_name,
+                options,
+            } => scan::execute_scan(&self.storage, table_name, options),
+            Request::Query(query) => query::execute_query(&self.storage, query),
+            request => access_mode_error(request, AccessMode::ReadOnly),
+        }
+    }
+
+    pub fn execute_write(&mut self, request: Request) -> Response {
+        match request {
+            Request::CreateTable(definition) => {
+                create_table::execute_create_table(&mut self.storage, definition)
+            }
+            Request::DeleteTable { table_name } => self
+                .storage
+                .delete_table(&table_name)
+                .map(|result| Response::TableDescription(result.output))
+                .unwrap_or_else(Response::Error),
+            Request::PutItem {
+                table_name,
+                item,
+                condition,
+                expression,
+                return_values,
+            } => self.execute_put_item_recorded(
+                table_name,
+                item,
+                condition,
+                expression,
+                return_values,
+            ),
+            Request::DeleteItem {
+                table_name,
+                key,
+                condition,
+                expression,
+                return_values,
+            } => self.execute_delete_item_recorded(
+                table_name,
+                key,
+                condition,
+                expression,
+                return_values,
+            ),
+            Request::UpdateItem(request) => self.execute_update_item_recorded(request),
+            Request::BatchWriteItem(request) => {
+                batch::execute_batch_write(&mut self.storage, request)
+            }
+            Request::TransactWriteItems(request) => {
+                batch::execute_transact_write(&mut self.storage, request)
+            }
+            Request::UpdateTimeToLive(request) => self
+                .ttl
+                .update(&self.storage, request)
                 .unwrap_or_else(Response::Error),
             Request::SweepTimeToLive { now_epoch_seconds } => self
                 .sweep_ttl(now_epoch_seconds)
@@ -199,11 +231,7 @@ where
                 utilities::seed_table(&mut self.storage, &mut self.streams, table_name, items)
                     .unwrap_or_else(Response::Error)
             }
-            Request::Scan {
-                table_name,
-                options,
-            } => scan::execute_scan(&self.storage, table_name, options),
-            Request::Query(query) => query::execute_query(&self.storage, query),
+            request => access_mode_error(request, AccessMode::WriteExclusive),
         }
     }
 
@@ -495,6 +523,38 @@ mod tests {
                 "{request:?}"
             );
         }
+    }
+
+    #[test]
+    fn split_execute_paths_enforce_access_mode() {
+        let mut engine = test_engine();
+        assert!(matches!(
+            engine.execute_write(Request::CreateTable(user_table_without_sort())),
+            Response::TableDescription(created) if created.name == "Users"
+        ));
+
+        assert_eq!(
+            engine.execute_read(Request::ListTables),
+            Response::TableNames(vec!["Users".to_string()])
+        );
+
+        assert!(matches!(
+            engine.execute_read(put_request(
+                "Users",
+                item([
+                    ("pk", AttributeValue::S("user#1".to_string())),
+                    ("name", AttributeValue::S("Ada".to_string())),
+                ]),
+            )),
+            Response::Error(error) if error.kind == ErrorKind::InternalServerError
+                && error.message.contains("access-mode mismatch")
+        ));
+
+        assert!(matches!(
+            engine.execute_write(Request::ListTables),
+            Response::Error(error) if error.kind == ErrorKind::InternalServerError
+                && error.message.contains("access-mode mismatch")
+        ));
     }
 
     #[test]
