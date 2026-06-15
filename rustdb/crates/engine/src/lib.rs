@@ -1,6 +1,6 @@
 use rustdb_protocol::{
-    AttributeMap, ErrorKind, Key, ProtocolError, Request, Response, ReturnValues, TableDefinition,
-    UpdateItemRequest,
+    AttributeMap, ErrorKind, Key, ProtocolError, Request, Response, ReturnConsumedCapacity,
+    ReturnValues, TableDefinition, UpdateItemRequest,
 };
 use rustdb_storage::Storage;
 
@@ -114,9 +114,11 @@ where
                 .list_tables()
                 .map(|result| Response::TableNames(result.output))
                 .unwrap_or_else(Response::Error),
-            Request::GetItem { table_name, key } => {
-                item::execute_get_item(&self.storage, table_name, key)
-            }
+            Request::GetItem {
+                table_name,
+                key,
+                return_consumed_capacity,
+            } => item::execute_get_item(&self.storage, table_name, key, return_consumed_capacity),
             Request::BatchGetItem(request) => batch::execute_batch_get(&self.storage, request),
             Request::TransactGetItems(request) => {
                 batch::execute_transact_get(&self.storage, request)
@@ -172,12 +174,14 @@ where
                 condition,
                 expression,
                 return_values,
+                return_consumed_capacity,
             } => self.execute_put_item_recorded(
                 table_name,
                 item,
                 condition,
                 expression,
                 return_values,
+                return_consumed_capacity,
             ),
             Request::DeleteItem {
                 table_name,
@@ -185,12 +189,14 @@ where
                 condition,
                 expression,
                 return_values,
+                return_consumed_capacity,
             } => self.execute_delete_item_recorded(
                 table_name,
                 key,
                 condition,
                 expression,
                 return_values,
+                return_consumed_capacity,
             ),
             Request::UpdateItem(request) => self.execute_update_item_recorded(request),
             Request::BatchWriteItem(request) => {
@@ -242,6 +248,7 @@ where
         condition: Option<String>,
         expression: rustdb_protocol::ExpressionContext,
         return_values: ReturnValues,
+        return_consumed_capacity: ReturnConsumedCapacity,
     ) -> Response {
         let context = match self.put_context(&table_name, item.clone(), &return_values) {
             Ok(context) => context,
@@ -254,6 +261,7 @@ where
             condition,
             expression,
             return_values,
+            return_consumed_capacity,
         );
         if !matches!(response, Response::Error(_)) {
             let new_image = Some(context.item.clone());
@@ -269,6 +277,7 @@ where
         condition: Option<String>,
         expression: rustdb_protocol::ExpressionContext,
         return_values: ReturnValues,
+        return_consumed_capacity: ReturnConsumedCapacity,
     ) -> Response {
         let context = match self.key_context(&table_name, &key, &return_values) {
             Ok(context) => context,
@@ -281,6 +290,7 @@ where
             condition,
             expression,
             return_values,
+            return_consumed_capacity,
         );
         if !matches!(response, Response::Error(_)) {
             self.record_change(context, None);
@@ -386,9 +396,10 @@ mod tests {
         AttributeMap, AttributeValue, BatchGetRequest, BatchGetTableRequest, BatchWriteItem,
         BatchWriteRequest, ErrorKind, ExpressionContext, GetShardIteratorRequest, IndexKind,
         IndexProjection, KeyCondition, KeySchema, KeyType, QueryRequest, ReadOptions, Request,
-        Response, ReturnValues, SecondaryIndexDefinition, Select, ShardIteratorType, SortCondition,
-        StreamEventName, TableDefinition, TimeToLiveStatus, TransactGetItem, TransactGetRequest,
-        TransactWriteItem, TransactWriteRequest, UpdateItemRequest, UpdateTimeToLiveRequest,
+        Response, ReturnConsumedCapacity, ReturnValues, SecondaryIndexDefinition, Select,
+        ShardIteratorType, SortCondition, StreamEventName, TableDefinition, TimeToLiveStatus,
+        TransactGetItem, TransactGetRequest, TransactWriteItem, TransactWriteRequest,
+        UpdateItemRequest, UpdateTimeToLiveRequest,
     };
     use rustdb_storage_memory::MemoryStorage;
 
@@ -405,6 +416,7 @@ mod tests {
             Request::GetItem {
                 table_name: "Users".to_string(),
                 key: key.clone(),
+                return_consumed_capacity: ReturnConsumedCapacity::None,
             },
             Request::Scan {
                 table_name: "Users".to_string(),
@@ -423,8 +435,12 @@ mod tests {
             }),
             Request::BatchGetItem(BatchGetRequest {
                 request_items: BTreeMap::new(),
+                return_consumed_capacity: ReturnConsumedCapacity::None,
             }),
-            Request::TransactGetItems(TransactGetRequest { items: Vec::new() }),
+            Request::TransactGetItems(TransactGetRequest {
+                items: Vec::new(),
+                return_consumed_capacity: ReturnConsumedCapacity::None,
+            }),
             Request::ListStreams { table_name: None },
             Request::DescribeStream {
                 stream_arn: "arn:aws:dynamodb:local:000000000000:table/Users/stream/rustdb"
@@ -485,9 +501,11 @@ mod tests {
                     )]),
                 },
                 return_values: ReturnValues::None,
+                return_consumed_capacity: ReturnConsumedCapacity::None,
             }),
             Request::BatchWriteItem(BatchWriteRequest {
                 request_items: BTreeMap::new(),
+                return_consumed_capacity: ReturnConsumedCapacity::None,
             }),
             Request::TransactWriteItems(TransactWriteRequest {
                 items: vec![TransactWriteItem::Put {
@@ -497,6 +515,7 @@ mod tests {
                     expression: ExpressionContext::default(),
                 }],
                 client_request_token: None,
+                return_consumed_capacity: ReturnConsumedCapacity::None,
             }),
             Request::UpdateTimeToLive(UpdateTimeToLiveRequest {
                 table_name: "Users".to_string(),
@@ -615,6 +634,7 @@ mod tests {
         let Response::Item(Some(stored)) = engine.execute(Request::GetItem {
             table_name: "Users".to_string(),
             key: key.clone(),
+            return_consumed_capacity: ReturnConsumedCapacity::None,
         }) else {
             panic!("expected stored item");
         };
@@ -652,9 +672,68 @@ mod tests {
             engine.execute(Request::GetItem {
                 table_name: "Users".to_string(),
                 key,
+                return_consumed_capacity: ReturnConsumedCapacity::None,
             }),
             Response::Item(None)
         );
+    }
+
+    #[test]
+    fn returns_consumed_capacity_only_when_requested() {
+        let mut engine = test_engine();
+        engine.execute(Request::CreateTable(user_table_without_sort()));
+
+        let user = item([
+            ("pk", AttributeValue::S("user#1".to_string())),
+            ("name", AttributeValue::S("Ada".to_string())),
+        ]);
+        assert!(matches!(
+            engine.execute(Request::PutItem {
+                table_name: "Users".to_string(),
+                item: user,
+                condition: None,
+                expression: ExpressionContext::default(),
+                return_values: ReturnValues::None,
+                return_consumed_capacity: ReturnConsumedCapacity::Total,
+            }),
+            Response::EmptyWithCapacity {
+                consumed_capacity: Some(capacity)
+            } if capacity.table_name.as_deref() == Some("Users")
+                && capacity.capacity_units >= 1.0
+        ));
+
+        let key = item([("pk", AttributeValue::S("user#1".to_string()))]);
+        assert!(matches!(
+            engine.execute(Request::GetItem {
+                table_name: "Users".to_string(),
+                key: key.clone(),
+                return_consumed_capacity: ReturnConsumedCapacity::Total,
+            }),
+            Response::ItemWithCapacity {
+                item: Some(_),
+                consumed_capacity: Some(capacity),
+            } if capacity.table_name.as_deref() == Some("Users")
+                && capacity.capacity_units >= 1.0
+        ));
+        assert!(matches!(
+            engine.execute(Request::Scan {
+                table_name: "Users".to_string(),
+                options: ReadOptions {
+                    return_consumed_capacity: ReturnConsumedCapacity::Total,
+                    ..ReadOptions::default()
+                },
+            }),
+            Response::Read(result) if result.consumed_capacity.is_some()
+        ));
+
+        assert!(matches!(
+            engine.execute(Request::GetItem {
+                table_name: "Users".to_string(),
+                key,
+                return_consumed_capacity: ReturnConsumedCapacity::None,
+            }),
+            Response::Item(Some(_))
+        ));
     }
 
     #[test]
@@ -717,6 +796,7 @@ mod tests {
                     ("sk", AttributeValue::S("profile".to_string())),
                     ("extra", AttributeValue::S("x".to_string())),
                 ]),
+                return_consumed_capacity: ReturnConsumedCapacity::None,
             }),
             Response::Error(error) if error.kind == ErrorKind::ValidationException
                 && error.message.contains("unexpected key attribute")
@@ -839,6 +919,7 @@ mod tests {
                 condition: Some("attribute_not_exists(pk)".to_string()),
                 expression: ExpressionContext::default(),
                 return_values: ReturnValues::None,
+                return_consumed_capacity: ReturnConsumedCapacity::None,
             }),
             Response::Empty
         );
@@ -850,6 +931,7 @@ mod tests {
                 condition: Some("attribute_not_exists(pk)".to_string()),
                 expression: ExpressionContext::default(),
                 return_values: ReturnValues::None,
+                return_consumed_capacity: ReturnConsumedCapacity::None,
             }),
             Response::Error(error) if error.kind == ErrorKind::ConditionalCheckFailedException
         ));
@@ -868,6 +950,7 @@ mod tests {
                 condition: Some("#name = :name".to_string()),
                 expression,
                 return_values: ReturnValues::AllOld,
+                return_consumed_capacity: ReturnConsumedCapacity::None,
             }),
             Response::Attributes(Some(old)) if old["name"] == AttributeValue::S("Ada".to_string())
         ));
@@ -959,6 +1042,7 @@ mod tests {
                 condition: Some("attribute_exists(pk)".to_string()),
                 expression,
                 return_values: ReturnValues::UpdatedNew,
+                return_consumed_capacity: ReturnConsumedCapacity::None,
             },
         )) else {
             panic!("expected updated attributes");
@@ -973,6 +1057,7 @@ mod tests {
         let Response::Item(Some(stored)) = engine.execute(Request::GetItem {
             table_name: "Users".to_string(),
             key: item([("pk", AttributeValue::S("user#1".to_string()))]),
+            return_consumed_capacity: ReturnConsumedCapacity::None,
         }) else {
             panic!("expected stored item");
         };
@@ -1015,6 +1100,7 @@ mod tests {
                 condition: None,
                 expression,
                 return_values: ReturnValues::AllNew,
+                return_consumed_capacity: ReturnConsumedCapacity::None,
             })),
             Response::Attributes(Some(updated)) if updated["visits"] == AttributeValue::N("0.3".to_string())
         ));
@@ -1031,6 +1117,7 @@ mod tests {
                 condition: Some("score = :rounded".to_string()),
                 expression,
                 return_values: ReturnValues::None,
+                return_consumed_capacity: ReturnConsumedCapacity::None,
             }),
             Response::Error(error) if error.kind == ErrorKind::ConditionalCheckFailedException
         ));
@@ -1054,6 +1141,7 @@ mod tests {
                 condition: None,
                 expression,
                 return_values: ReturnValues::None,
+                return_consumed_capacity: ReturnConsumedCapacity::None,
             })),
             Response::Error(error) if error.kind == ErrorKind::ValidationException
                 && error.message.contains("cannot modify key")
@@ -1315,6 +1403,7 @@ mod tests {
                 condition: None,
                 expression,
                 return_values: ReturnValues::None,
+                return_consumed_capacity: ReturnConsumedCapacity::None,
             })),
             Response::Empty
         );
@@ -1412,9 +1501,12 @@ mod tests {
         );
         assert!(matches!(
             engine.execute(Request::BatchWriteItem(BatchWriteRequest {
-                request_items: writes
+                request_items: writes,
+                return_consumed_capacity: ReturnConsumedCapacity::Total,
             })),
             Response::BatchWrite(result) if result.unprocessed_items.is_empty()
+                && result.consumed_capacity.len() == 1
+                && result.consumed_capacity[0].table_name.as_deref() == Some("Users")
         ));
 
         let mut reads = BTreeMap::new();
@@ -1431,6 +1523,7 @@ mod tests {
         );
         let Response::BatchGet(result) = engine.execute(Request::BatchGetItem(BatchGetRequest {
             request_items: reads,
+            return_consumed_capacity: ReturnConsumedCapacity::Total,
         })) else {
             panic!("expected BatchGetItem result");
         };
@@ -1439,6 +1532,11 @@ mod tests {
         assert_eq!(users[0]["name"], AttributeValue::S("Ada".to_string()));
         assert!(!users[0].contains_key("hidden"));
         assert!(result.unprocessed_keys.is_empty());
+        assert_eq!(result.consumed_capacity.len(), 1);
+        assert_eq!(
+            result.consumed_capacity[0].table_name.as_deref(),
+            Some("Users")
+        );
 
         let mut deletes = BTreeMap::new();
         deletes.insert(
@@ -1449,7 +1547,8 @@ mod tests {
         );
         assert!(matches!(
             engine.execute(Request::BatchWriteItem(BatchWriteRequest {
-                request_items: deletes
+                request_items: deletes,
+                return_consumed_capacity: ReturnConsumedCapacity::None,
             })),
             Response::BatchWrite(_)
         ));
@@ -1457,6 +1556,7 @@ mod tests {
             engine.execute(Request::GetItem {
                 table_name: "Users".to_string(),
                 key: item([("pk", AttributeValue::S("user#2".to_string()))]),
+                return_consumed_capacity: ReturnConsumedCapacity::None,
             }),
             Response::Item(None)
         );
@@ -1475,7 +1575,8 @@ mod tests {
         );
         assert!(matches!(
             engine.execute(Request::BatchWriteItem(BatchWriteRequest {
-                request_items: invalid
+                request_items: invalid,
+                return_consumed_capacity: ReturnConsumedCapacity::None,
             })),
             Response::Error(error) if error.kind == ErrorKind::ValidationException
         ));
@@ -1483,6 +1584,7 @@ mod tests {
             engine.execute(Request::GetItem {
                 table_name: "Users".to_string(),
                 key: item([("pk", AttributeValue::S("user#3".to_string()))]),
+                return_consumed_capacity: ReturnConsumedCapacity::None,
             }),
             Response::Item(None)
         );
@@ -1506,7 +1608,8 @@ mod tests {
         );
         assert!(matches!(
             engine.execute(Request::BatchGetItem(BatchGetRequest {
-                request_items: batch_get
+                request_items: batch_get,
+                return_consumed_capacity: ReturnConsumedCapacity::None,
             })),
             Response::Error(error) if error.kind == ErrorKind::ValidationException
                 && error.message.contains("BatchGetItem")
@@ -1523,7 +1626,8 @@ mod tests {
         );
         assert!(matches!(
             engine.execute(Request::BatchWriteItem(BatchWriteRequest {
-                request_items: batch_write
+                request_items: batch_write,
+                return_consumed_capacity: ReturnConsumedCapacity::None,
             })),
             Response::Error(error) if error.kind == ErrorKind::ValidationException
                 && error.message.contains("BatchWriteItem")
@@ -1538,6 +1642,7 @@ mod tests {
                         projection: None,
                     })
                     .collect(),
+                return_consumed_capacity: ReturnConsumedCapacity::None,
             })),
             Response::Error(error) if error.kind == ErrorKind::ValidationException
                 && error.message.contains("TransactGetItems")
@@ -1554,6 +1659,7 @@ mod tests {
                     })
                     .collect(),
                 client_request_token: None,
+                return_consumed_capacity: ReturnConsumedCapacity::None,
             })),
             Response::Error(error) if error.kind == ErrorKind::ValidationException
                 && error.message.contains("TransactWriteItems")
@@ -1594,6 +1700,7 @@ mod tests {
                         projection: None,
                     },
                 ],
+                return_consumed_capacity: ReturnConsumedCapacity::None,
             }))
         else {
             panic!("expected TransactGetItems result");
@@ -1618,6 +1725,7 @@ mod tests {
                         condition: None,
                         expression: update_expression,
                         return_values: ReturnValues::None,
+                        return_consumed_capacity: ReturnConsumedCapacity::None,
                     }),
                     TransactWriteItem::Put {
                         table_name: "Users".to_string(),
@@ -1636,12 +1744,14 @@ mod tests {
                     },
                 ],
                 client_request_token: None,
+                return_consumed_capacity: ReturnConsumedCapacity::None,
             })),
             Response::TransactWrite
         );
         let Response::Item(Some(user1)) = engine.execute(Request::GetItem {
             table_name: "Users".to_string(),
             key: item([("pk", AttributeValue::S("user#1".to_string()))]),
+            return_consumed_capacity: ReturnConsumedCapacity::None,
         }) else {
             panic!("expected updated user#1");
         };
@@ -1650,6 +1760,7 @@ mod tests {
             engine.execute(Request::GetItem {
                 table_name: "Users".to_string(),
                 key: item([("pk", AttributeValue::S("user#2".to_string()))]),
+                return_consumed_capacity: ReturnConsumedCapacity::None,
             }),
             Response::Item(Some(_))
         ));
@@ -1657,6 +1768,7 @@ mod tests {
             engine.execute(Request::GetItem {
                 table_name: "Users".to_string(),
                 key: item([("pk", AttributeValue::S("user#3".to_string()))]),
+                return_consumed_capacity: ReturnConsumedCapacity::None,
             }),
             Response::Item(None)
         );
@@ -1678,6 +1790,7 @@ mod tests {
                     },
                 ],
                 client_request_token: Some("token-1".to_string()),
+                return_consumed_capacity: ReturnConsumedCapacity::None,
             }))
         else {
             panic!("expected transaction cancellation");
@@ -1691,6 +1804,7 @@ mod tests {
             engine.execute(Request::GetItem {
                 table_name: "Users".to_string(),
                 key: item([("pk", AttributeValue::S("user#4".to_string()))]),
+                return_consumed_capacity: ReturnConsumedCapacity::None,
             }),
             Response::Item(None)
         );
@@ -1719,6 +1833,7 @@ mod tests {
             condition: None,
             expression,
             return_values: ReturnValues::None,
+            return_consumed_capacity: ReturnConsumedCapacity::None,
         }));
         engine.execute(delete_request(
             "Users",
@@ -1819,6 +1934,7 @@ mod tests {
             engine.execute(Request::GetItem {
                 table_name: "Users".to_string(),
                 key: item([("pk", AttributeValue::S("expired".to_string()))]),
+                return_consumed_capacity: ReturnConsumedCapacity::None,
             }),
             Response::Item(None)
         );
@@ -1826,6 +1942,7 @@ mod tests {
             engine.execute(Request::GetItem {
                 table_name: "Users".to_string(),
                 key: item([("pk", AttributeValue::S("fresh".to_string()))]),
+                return_consumed_capacity: ReturnConsumedCapacity::None,
             }),
             Response::Item(Some(_))
         ));
@@ -1969,6 +2086,7 @@ mod tests {
             condition: None,
             expression: ExpressionContext::default(),
             return_values: ReturnValues::None,
+            return_consumed_capacity: ReturnConsumedCapacity::None,
         }
     }
 
@@ -1979,6 +2097,7 @@ mod tests {
             condition: None,
             expression: ExpressionContext::default(),
             return_values: ReturnValues::None,
+            return_consumed_capacity: ReturnConsumedCapacity::None,
         }
     }
 
@@ -2014,6 +2133,7 @@ mod tests {
             items,
             last_evaluated_key: None,
             select: Select::AllAttributes,
+            consumed_capacity: None,
         })
     }
 }

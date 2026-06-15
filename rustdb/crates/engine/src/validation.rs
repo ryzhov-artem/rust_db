@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rustdb_protocol::{
     AttributeMap, AttributeValue, DynamoNumber, ErrorKind, Key, KeySchema, KeyType, ProtocolError,
-    QueryRequest, ReadOptions, Select, SortCondition, TableDefinition,
+    QueryRequest, ReadOptions, ReturnConsumedCapacity, Select, SortCondition, TableDefinition,
 };
 use rustdb_storage::SortKeyCondition;
 
@@ -38,6 +38,7 @@ pub(crate) struct ValidatedReadOptions {
     pub exclusive_start_key: Option<Key>,
     pub select: Select,
     pub projection: Option<Vec<String>>,
+    pub return_consumed_capacity: ReturnConsumedCapacity,
 }
 
 pub(crate) fn validate_table_definition(definition: &TableDefinition) -> Result<(), ProtocolError> {
@@ -195,6 +196,7 @@ pub(crate) fn validate_read_options(
         exclusive_start_key,
         select: options.select,
         projection: options.projection,
+        return_consumed_capacity: options.return_consumed_capacity,
     })
 }
 

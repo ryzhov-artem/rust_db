@@ -1,10 +1,19 @@
-use rustdb_protocol::{AttributeMap, ReadResult, Response, Select};
+use rustdb_protocol::{AttributeMap, ConsumedCapacity, ReadResult, Response, Select};
 use rustdb_storage::ReadPage;
 
 use crate::expressions::project_item;
 use crate::validation::ValidatedReadOptions;
 
-pub(crate) fn read_response(page: ReadPage, options: ValidatedReadOptions) -> Response {
+pub(crate) fn read_response(
+    page: ReadPage,
+    options: ValidatedReadOptions,
+    consumed_capacity: Option<ConsumedCapacity>,
+) -> Response {
+    let consumed_capacity = if options.return_consumed_capacity.should_return() {
+        consumed_capacity
+    } else {
+        None
+    };
     let count = page.items.len();
     let items = if matches!(options.select, Select::Count) {
         Vec::new()
@@ -18,6 +27,7 @@ pub(crate) fn read_response(page: ReadPage, options: ValidatedReadOptions) -> Re
         scanned_count: page.scanned_count,
         last_evaluated_key: page.last_evaluated_key,
         select: options.select,
+        consumed_capacity,
     })
 }
 

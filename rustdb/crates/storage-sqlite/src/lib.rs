@@ -5,7 +5,10 @@ use rustdb_protocol::{
     AttributeMap, AttributeValue, DynamoNumber, ErrorKind, IndexProjection, Key, KeySchema,
     ProtocolError, SecondaryIndexDefinition, TableDefinition,
 };
-use rustdb_storage::{OperationResult, ReadPage, SortKeyCondition, Storage, StorageResult};
+use rustdb_storage::{
+    OperationResult, ReadPage, SortKeyCondition, Storage, StorageResult, read_capacity,
+    write_capacity,
+};
 
 const SCHEMA_VERSION: &str = "1";
 
@@ -210,6 +213,7 @@ impl Storage for SqliteStorage {
         let table_sql = quote_ident(&item_table_name(table_name));
         let item_json = serde_json::to_string(&item).map_err(serde_error)?;
         let item_size = item_json.len() as i64;
+        let consumed_capacity = write_capacity(table_name, Some(&item));
 
         self.conn
             .execute_batch("BEGIN IMMEDIATE")
@@ -234,7 +238,7 @@ impl Storage for SqliteStorage {
                 )
                 .map_err(sqlite_error)?;
             add_index_entries(&self.conn, &definition, &encoded_key, &item)?;
-            Ok(OperationResult::new(()))
+            Ok(OperationResult::with_capacity((), consumed_capacity))
         })();
         finish_transaction(&self.conn, result)
     }
@@ -253,7 +257,8 @@ impl Storage for SqliteStorage {
             .optional()
             .map_err(sqlite_error)?;
         let item = item_json.map(|value| decode_item(&value)).transpose()?;
-        Ok(OperationResult::new(item))
+        let consumed_capacity = read_capacity(table_name, item.as_slice());
+        Ok(OperationResult::with_capacity(item, consumed_capacity))
     }
 
     fn delete_item(&mut self, table_name: &str, key: &Key) -> StorageResult<Option<AttributeMap>> {
@@ -275,6 +280,7 @@ impl Storage for SqliteStorage {
                 .optional()
                 .map_err(sqlite_error)?;
             let item = item_json.map(|value| decode_item(&value)).transpose()?;
+            let consumed_capacity = write_capacity(table_name, item.as_ref());
             if item.is_some() {
                 remove_index_entries(&self.conn, &definition, &encoded_key)?;
                 self.conn
@@ -284,7 +290,7 @@ impl Storage for SqliteStorage {
                     )
                     .map_err(sqlite_error)?;
             }
-            Ok(OperationResult::new(item))
+            Ok(OperationResult::with_capacity(item, consumed_capacity))
         })();
         finish_transaction(&self.conn, result)
     }
@@ -305,12 +311,9 @@ impl Storage for SqliteStorage {
         let start = exclusive_start_key
             .map(CanonicalKey::try_from)
             .transpose()?;
-        Ok(OperationResult::new(page_rows(
-            &definition,
-            rows,
-            start.as_ref(),
-            limit,
-        )))
+        let page = page_rows(&definition, rows, start.as_ref(), limit);
+        let consumed_capacity = read_capacity(table_name, &page.items);
+        Ok(OperationResult::with_capacity(page, consumed_capacity))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -341,12 +344,9 @@ impl Storage for SqliteStorage {
         let start = exclusive_start_key
             .map(CanonicalKey::try_from)
             .transpose()?;
-        Ok(OperationResult::new(page_rows(
-            &definition,
-            rows,
-            start.as_ref(),
-            limit,
-        )))
+        let page = page_rows(&definition, rows, start.as_ref(), limit);
+        let consumed_capacity = read_capacity(table_name, &page.items);
+        Ok(OperationResult::with_capacity(page, consumed_capacity))
     }
 
     fn reset_storage(&mut self) -> StorageResult<()> {

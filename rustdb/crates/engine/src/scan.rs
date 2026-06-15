@@ -24,6 +24,6 @@ where
             options.exclusive_start_key.as_ref(),
             options.limit,
         )
-        .map(|result| read_response(result.output, options))
+        .map(|result| read_response(result.output, options, result.consumed_capacity))
         .unwrap_or_else(Response::Error)
 }

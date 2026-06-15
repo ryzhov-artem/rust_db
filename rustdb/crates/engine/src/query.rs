@@ -27,6 +27,6 @@ where
             validated.read.exclusive_start_key.as_ref(),
             validated.read.limit,
         )
-        .map(|result| read_response(result.output, validated.read))
+        .map(|result| read_response(result.output, validated.read, result.consumed_capacity))
         .unwrap_or_else(Response::Error)
 }

@@ -115,10 +115,12 @@ pub enum Request {
         condition: Option<String>,
         expression: ExpressionContext,
         return_values: ReturnValues,
+        return_consumed_capacity: ReturnConsumedCapacity,
     },
     GetItem {
         table_name: String,
         key: AttributeMap,
+        return_consumed_capacity: ReturnConsumedCapacity,
     },
     DeleteItem {
         table_name: String,
@@ -126,6 +128,7 @@ pub enum Request {
         condition: Option<String>,
         expression: ExpressionContext,
         return_values: ReturnValues,
+        return_consumed_capacity: ReturnConsumedCapacity,
     },
     UpdateItem(UpdateItemRequest),
     BatchGetItem(BatchGetRequest),
@@ -168,18 +171,29 @@ pub enum Request {
     Query(QueryRequest),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Response {
     TableDescription(TableDefinition),
     TableNames(Vec<String>),
     Item(Option<AttributeMap>),
+    ItemWithCapacity {
+        item: Option<AttributeMap>,
+        consumed_capacity: Option<ConsumedCapacity>,
+    },
     Attributes(Option<AttributeMap>),
+    AttributesWithCapacity {
+        attributes: Option<AttributeMap>,
+        consumed_capacity: Option<ConsumedCapacity>,
+    },
     Items(Vec<AttributeMap>),
     Read(ReadResult),
     BatchGet(BatchGetResult),
     BatchWrite(BatchWriteResult),
     TransactGet(TransactGetResult),
     TransactWrite,
+    TransactWriteWithCapacity {
+        consumed_capacity: Vec<ConsumedCapacity>,
+    },
     StreamList(Vec<StreamSummary>),
     StreamDescription(StreamDescription),
     ShardIterator(String),
@@ -187,6 +201,9 @@ pub enum Response {
     TimeToLiveDescription(TimeToLiveDescription),
     Utility(UtilityResult),
     Empty,
+    EmptyWithCapacity {
+        consumed_capacity: Option<ConsumedCapacity>,
+    },
     Error(ProtocolError),
 }
 
@@ -296,6 +313,7 @@ pub struct UtilityResult {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchGetRequest {
     pub request_items: BTreeMap<String, BatchGetTableRequest>,
+    pub return_consumed_capacity: ReturnConsumedCapacity,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -305,15 +323,17 @@ pub struct BatchGetTableRequest {
     pub projection: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BatchGetResult {
     pub responses: BTreeMap<String, Vec<AttributeMap>>,
     pub unprocessed_keys: BTreeMap<String, BatchGetTableRequest>,
+    pub consumed_capacity: Vec<ConsumedCapacity>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchWriteRequest {
     pub request_items: BTreeMap<String, Vec<BatchWriteItem>>,
+    pub return_consumed_capacity: ReturnConsumedCapacity,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -322,14 +342,16 @@ pub enum BatchWriteItem {
     Delete { key: AttributeMap },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BatchWriteResult {
     pub unprocessed_items: BTreeMap<String, Vec<BatchWriteItem>>,
+    pub consumed_capacity: Vec<ConsumedCapacity>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransactGetRequest {
     pub items: Vec<TransactGetItem>,
+    pub return_consumed_capacity: ReturnConsumedCapacity,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -339,15 +361,17 @@ pub struct TransactGetItem {
     pub projection: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TransactGetResult {
     pub responses: Vec<Option<AttributeMap>>,
+    pub consumed_capacity: Vec<ConsumedCapacity>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransactWriteRequest {
     pub items: Vec<TransactWriteItem>,
     pub client_request_token: Option<String>,
+    pub return_consumed_capacity: ReturnConsumedCapacity,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -407,6 +431,7 @@ pub struct ReadOptions {
     pub consistent_read: bool,
     pub select: Select,
     pub projection: Option<Vec<String>>,
+    pub return_consumed_capacity: ReturnConsumedCapacity,
 }
 
 impl Default for ReadOptions {
@@ -418,6 +443,7 @@ impl Default for ReadOptions {
             consistent_read: false,
             select: Select::AllAttributes,
             projection: None,
+            return_consumed_capacity: ReturnConsumedCapacity::None,
         }
     }
 }
@@ -429,13 +455,14 @@ pub enum Select {
     Count,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ReadResult {
     pub items: Vec<AttributeMap>,
     pub count: usize,
     pub scanned_count: usize,
     pub last_evaluated_key: Option<AttributeMap>,
     pub select: Select,
+    pub consumed_capacity: Option<ConsumedCapacity>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -452,6 +479,7 @@ pub struct UpdateItemRequest {
     pub condition: Option<String>,
     pub expression: ExpressionContext,
     pub return_values: ReturnValues,
+    pub return_consumed_capacity: ReturnConsumedCapacity,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -462,4 +490,24 @@ pub enum ReturnValues {
     AllNew,
     UpdatedOld,
     UpdatedNew,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReturnConsumedCapacity {
+    #[default]
+    None,
+    Total,
+    Indexes,
+}
+
+impl ReturnConsumedCapacity {
+    pub fn should_return(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConsumedCapacity {
+    pub table_name: Option<String>,
+    pub capacity_units: f64,
 }

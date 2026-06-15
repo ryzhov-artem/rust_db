@@ -1,6 +1,6 @@
 use rustdb_protocol::{
-    AttributeMap, ErrorKind, ExpressionContext, ProtocolError, Response, ReturnValues,
-    UpdateItemRequest,
+    AttributeMap, ConsumedCapacity, ErrorKind, ExpressionContext, ProtocolError, Response,
+    ReturnConsumedCapacity, ReturnValues, UpdateItemRequest,
 };
 use rustdb_storage::Storage;
 
@@ -14,6 +14,7 @@ pub(crate) fn execute_put_item<S>(
     condition: Option<String>,
     expression: ExpressionContext,
     return_values: ReturnValues,
+    return_consumed_capacity: ReturnConsumedCapacity,
 ) -> Response
 where
     S: Storage,
@@ -40,9 +41,13 @@ where
 
     storage
         .put_item(&table_name, key, item)
-        .map(|_| match return_values {
-            ReturnValues::None => Response::Empty,
-            ReturnValues::AllOld => Response::Attributes(old),
+        .map(|result| match return_values {
+            ReturnValues::None => {
+                empty_response(return_consumed_capacity, result.consumed_capacity)
+            }
+            ReturnValues::AllOld => {
+                attributes_response(old, return_consumed_capacity, result.consumed_capacity)
+            }
             ReturnValues::AllNew | ReturnValues::UpdatedOld | ReturnValues::UpdatedNew => {
                 unreachable!("validated return values")
             }
@@ -50,7 +55,12 @@ where
         .unwrap_or_else(Response::Error)
 }
 
-pub(crate) fn execute_get_item<S>(storage: &S, table_name: String, key: AttributeMap) -> Response
+pub(crate) fn execute_get_item<S>(
+    storage: &S,
+    table_name: String,
+    key: AttributeMap,
+    return_consumed_capacity: ReturnConsumedCapacity,
+) -> Response
 where
     S: Storage,
 {
@@ -65,7 +75,13 @@ where
 
     storage
         .get_item(&table_name, &key)
-        .map(|result| Response::Item(result.output))
+        .map(|result| {
+            item_response(
+                result.output,
+                return_consumed_capacity,
+                result.consumed_capacity,
+            )
+        })
         .unwrap_or_else(Response::Error)
 }
 
@@ -76,6 +92,7 @@ pub(crate) fn execute_delete_item<S>(
     condition: Option<String>,
     expression: ExpressionContext,
     return_values: ReturnValues,
+    return_consumed_capacity: ReturnConsumedCapacity,
 ) -> Response
 where
     S: Storage,
@@ -103,8 +120,14 @@ where
     storage
         .delete_item(&table_name, &key)
         .map(|result| match return_values {
-            ReturnValues::None => Response::Empty,
-            ReturnValues::AllOld => Response::Attributes(result.output),
+            ReturnValues::None => {
+                empty_response(return_consumed_capacity, result.consumed_capacity)
+            }
+            ReturnValues::AllOld => attributes_response(
+                result.output,
+                return_consumed_capacity,
+                result.consumed_capacity,
+            ),
             ReturnValues::AllNew | ReturnValues::UpdatedOld | ReturnValues::UpdatedNew => {
                 unreachable!("validated return values")
             }
@@ -170,10 +193,60 @@ where
         }
     };
 
+    let return_consumed_capacity = request.return_consumed_capacity;
     storage
         .put_item(&request.table_name, key, updated_item)
-        .map(|_| response)
+        .map(|result| match response {
+            Response::Empty => empty_response(return_consumed_capacity, result.consumed_capacity),
+            Response::Attributes(attributes) => attributes_response(
+                attributes,
+                return_consumed_capacity,
+                result.consumed_capacity,
+            ),
+            other => other,
+        })
         .unwrap_or_else(Response::Error)
+}
+
+fn item_response(
+    item: Option<AttributeMap>,
+    return_consumed_capacity: ReturnConsumedCapacity,
+    consumed_capacity: Option<ConsumedCapacity>,
+) -> Response {
+    if return_consumed_capacity.should_return() {
+        Response::ItemWithCapacity {
+            item,
+            consumed_capacity,
+        }
+    } else {
+        Response::Item(item)
+    }
+}
+
+fn attributes_response(
+    attributes: Option<AttributeMap>,
+    return_consumed_capacity: ReturnConsumedCapacity,
+    consumed_capacity: Option<ConsumedCapacity>,
+) -> Response {
+    if return_consumed_capacity.should_return() {
+        Response::AttributesWithCapacity {
+            attributes,
+            consumed_capacity,
+        }
+    } else {
+        Response::Attributes(attributes)
+    }
+}
+
+fn empty_response(
+    return_consumed_capacity: ReturnConsumedCapacity,
+    consumed_capacity: Option<ConsumedCapacity>,
+) -> Response {
+    if return_consumed_capacity.should_return() {
+        Response::EmptyWithCapacity { consumed_capacity }
+    } else {
+        Response::Empty
+    }
 }
 
 fn validate_put_delete_return_values(return_values: &ReturnValues) -> Result<(), ProtocolError> {

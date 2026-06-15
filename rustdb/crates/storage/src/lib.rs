@@ -1,6 +1,8 @@
 use std::path::Path;
 
-use rustdb_protocol::{AttributeMap, AttributeValue, Key, ProtocolError, TableDefinition};
+use rustdb_protocol::{
+    AttributeMap, AttributeValue, ConsumedCapacity, Key, ProtocolError, TableDefinition,
+};
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
@@ -20,12 +22,13 @@ impl<T> OperationResult<T> {
             consumed_capacity: None,
         }
     }
-}
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct ConsumedCapacity {
-    pub table_name: Option<String>,
-    pub capacity_units: f64,
+    pub fn with_capacity(output: T, consumed_capacity: ConsumedCapacity) -> Self {
+        Self {
+            output,
+            consumed_capacity: Some(consumed_capacity),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,4 +93,60 @@ fn unsupported_storage_utility(operation: &str) -> ProtocolError {
         rustdb_protocol::ErrorKind::ValidationException,
         format!("Storage backend does not support {operation}"),
     )
+}
+
+pub fn read_capacity(table_name: &str, items: &[AttributeMap]) -> ConsumedCapacity {
+    let bytes = items.iter().map(estimate_item_size).sum::<usize>();
+    ConsumedCapacity {
+        table_name: Some(table_name.to_string()),
+        capacity_units: capacity_units(bytes, 4096),
+    }
+}
+
+pub fn write_capacity(table_name: &str, item: Option<&AttributeMap>) -> ConsumedCapacity {
+    ConsumedCapacity {
+        table_name: Some(table_name.to_string()),
+        capacity_units: capacity_units(item.map(estimate_item_size).unwrap_or(1), 1024),
+    }
+}
+
+pub fn sum_consumed_capacity(
+    capacity: impl IntoIterator<Item = ConsumedCapacity>,
+) -> Vec<ConsumedCapacity> {
+    let mut by_table = std::collections::BTreeMap::<Option<String>, f64>::new();
+    for consumed in capacity {
+        *by_table.entry(consumed.table_name).or_default() += consumed.capacity_units;
+    }
+    by_table
+        .into_iter()
+        .map(|(table_name, capacity_units)| ConsumedCapacity {
+            table_name,
+            capacity_units,
+        })
+        .collect()
+}
+
+fn capacity_units(bytes: usize, unit: usize) -> f64 {
+    let bytes = bytes.max(1);
+    bytes.div_ceil(unit).max(1) as f64
+}
+
+pub fn estimate_item_size(item: &AttributeMap) -> usize {
+    item.iter()
+        .map(|(name, value)| name.len() + estimate_attribute_size(value))
+        .sum()
+}
+
+fn estimate_attribute_size(value: &AttributeValue) -> usize {
+    match value {
+        AttributeValue::S(value) | AttributeValue::N(value) => value.len(),
+        AttributeValue::B(value) => value.len(),
+        AttributeValue::Bool(_) | AttributeValue::Null => 1,
+        AttributeValue::M(value) => estimate_item_size(value),
+        AttributeValue::L(value) => value.iter().map(estimate_attribute_size).sum(),
+        AttributeValue::Ss(value) | AttributeValue::Ns(value) => {
+            value.iter().map(String::len).sum()
+        }
+        AttributeValue::Bs(value) => value.iter().map(Vec::len).sum(),
+    }
 }

@@ -4,7 +4,10 @@ use rustdb_protocol::{
     AttributeMap, AttributeValue, DynamoNumber, ErrorKind, IndexProjection, Key, KeySchema,
     ProtocolError, SecondaryIndexDefinition, TableDefinition,
 };
-use rustdb_storage::{OperationResult, ReadPage, SortKeyCondition, Storage, StorageResult};
+use rustdb_storage::{
+    OperationResult, ReadPage, SortKeyCondition, Storage, StorageResult, read_capacity,
+    write_capacity,
+};
 
 #[derive(Debug, Default)]
 pub struct MemoryStorage {
@@ -104,8 +107,9 @@ impl Storage for MemoryStorage {
             remove_index_entries(table, &table_key, &old.item)?;
         }
         add_index_entries(table, &table_key, &item)?;
+        let consumed_capacity = write_capacity(table_name, Some(&item));
         table.items.insert(table_key, StoredItem { key, item });
-        Ok(OperationResult::new(()))
+        Ok(OperationResult::with_capacity((), consumed_capacity))
     }
 
     fn get_item(&self, table_name: &str, key: &Key) -> StorageResult<Option<AttributeMap>> {
@@ -114,9 +118,9 @@ impl Storage for MemoryStorage {
             .get(table_name)
             .ok_or_else(|| table_not_found(table_name))?;
         let key = CanonicalKey::try_from(key)?;
-        Ok(OperationResult::new(
-            table.items.get(&key).map(|stored| stored.item.clone()),
-        ))
+        let item = table.items.get(&key).map(|stored| stored.item.clone());
+        let consumed_capacity = read_capacity(table_name, item.as_slice());
+        Ok(OperationResult::with_capacity(item, consumed_capacity))
     }
 
     fn delete_item(&mut self, table_name: &str, key: &Key) -> StorageResult<Option<AttributeMap>> {
@@ -129,7 +133,9 @@ impl Storage for MemoryStorage {
         if let Some(stored) = &stored {
             remove_index_entries(table, &key, &stored.item)?;
         }
-        Ok(OperationResult::new(stored.map(|stored| stored.item)))
+        let item = stored.map(|stored| stored.item);
+        let consumed_capacity = write_capacity(table_name, item.as_ref());
+        Ok(OperationResult::with_capacity(item, consumed_capacity))
     }
 
     fn scan(
@@ -150,13 +156,9 @@ impl Storage for MemoryStorage {
             Some(index_name) => index_scan_values(table, index_name)?,
             None => table.items.iter().collect::<Vec<_>>(),
         };
-        Ok(OperationResult::new(page_values(
-            &table.definition,
-            index_name,
-            values,
-            start.as_ref(),
-            limit,
-        )))
+        let page = page_values(&table.definition, index_name, values, start.as_ref(), limit);
+        let consumed_capacity = read_capacity(table_name, &page.items);
+        Ok(OperationResult::with_capacity(page, consumed_capacity))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -197,13 +199,9 @@ impl Storage for MemoryStorage {
             items.reverse();
         }
 
-        Ok(OperationResult::new(page_values(
-            &table.definition,
-            index_name,
-            items,
-            start.as_ref(),
-            limit,
-        )))
+        let page = page_values(&table.definition, index_name, items, start.as_ref(), limit);
+        let consumed_capacity = read_capacity(table_name, &page.items);
+        Ok(OperationResult::with_capacity(page, consumed_capacity))
     }
 
     fn reset_storage(&mut self) -> StorageResult<()> {

@@ -2,11 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rustdb_protocol::{
     AttributeMap, BatchGetRequest, BatchGetResult, BatchWriteItem, BatchWriteRequest,
-    BatchWriteResult, CancellationReason, ErrorKind, ExpressionContext, Key, ProtocolError,
-    Response, TransactGetRequest, TransactGetResult, TransactWriteItem, TransactWriteRequest,
-    UpdateItemRequest,
+    BatchWriteResult, CancellationReason, ConsumedCapacity, ErrorKind, ExpressionContext, Key,
+    ProtocolError, Response, TransactGetRequest, TransactGetResult, TransactWriteItem,
+    TransactWriteRequest, UpdateItemRequest,
 };
-use rustdb_storage::Storage;
+use rustdb_storage::{Storage, sum_consumed_capacity};
 
 use crate::expressions::{apply_update, evaluate_condition, project_item};
 use crate::validation::{validate_key_map, validate_put_item};
@@ -32,6 +32,7 @@ pub(crate) fn execute_batch_get<S>(storage: &S, request: BatchGetRequest) -> Res
 where
     S: Storage,
 {
+    let return_consumed_capacity = request.return_consumed_capacity;
     let total = request
         .request_items
         .values()
@@ -44,6 +45,7 @@ where
     }
 
     let mut responses = BTreeMap::new();
+    let mut consumed_capacity = Vec::new();
     for (table_name, table_request) in request.request_items {
         let definition = match storage.table_metadata(&table_name) {
             Ok(result) => result.output,
@@ -56,7 +58,12 @@ where
                 Err(error) => return Response::Error(error),
             };
             let item = match storage.get_item(&table_name, &key) {
-                Ok(result) => result.output,
+                Ok(result) => {
+                    if let Some(capacity) = result.consumed_capacity {
+                        consumed_capacity.push(capacity);
+                    }
+                    result.output
+                }
                 Err(error) => return Response::Error(error),
             };
             if let Some(item) = item {
@@ -69,6 +76,7 @@ where
     Response::BatchGet(BatchGetResult {
         responses,
         unprocessed_keys: BTreeMap::new(),
+        consumed_capacity: returned_capacity(return_consumed_capacity, consumed_capacity),
     })
 }
 
@@ -76,6 +84,7 @@ pub(crate) fn execute_batch_write<S>(storage: &mut S, request: BatchWriteRequest
 where
     S: Storage,
 {
+    let return_consumed_capacity = request.return_consumed_capacity;
     let total = request.request_items.values().map(Vec::len).sum::<usize>();
     if total > MAX_BATCH_WRITE_ITEMS {
         return Response::Error(validation_error(format!(
@@ -116,12 +125,14 @@ where
         }
     }
 
-    if let Err(error) = apply_writes(storage, writes) {
-        return Response::Error(error);
-    }
+    let consumed_capacity = match apply_writes(storage, writes) {
+        Ok(value) => value,
+        Err(error) => return Response::Error(error),
+    };
 
     Response::BatchWrite(BatchWriteResult {
         unprocessed_items: BTreeMap::new(),
+        consumed_capacity: returned_capacity(return_consumed_capacity, consumed_capacity),
     })
 }
 
@@ -129,6 +140,7 @@ pub(crate) fn execute_transact_get<S>(storage: &S, request: TransactGetRequest) 
 where
     S: Storage,
 {
+    let return_consumed_capacity = request.return_consumed_capacity;
     if request.items.len() > MAX_TRANSACTION_ITEMS {
         return Response::Error(validation_error(format!(
             "TransactGetItems cannot contain more than {MAX_TRANSACTION_ITEMS} items"
@@ -136,6 +148,7 @@ where
     }
 
     let mut responses = Vec::new();
+    let mut consumed_capacity = Vec::new();
     for request_item in request.items {
         let projection = request_item.projection.as_deref();
         let definition = match storage.table_metadata(&request_item.table_name) {
@@ -147,19 +160,28 @@ where
             Err(error) => return Response::Error(error),
         };
         let output = match storage.get_item(&request_item.table_name, &key) {
-            Ok(result) => result.output,
+            Ok(result) => {
+                if let Some(capacity) = result.consumed_capacity {
+                    consumed_capacity.push(capacity);
+                }
+                result.output
+            }
             Err(error) => return Response::Error(error),
         };
         responses.push(output.map(|item| project_optional(item, projection)));
     }
 
-    Response::TransactGet(TransactGetResult { responses })
+    Response::TransactGet(TransactGetResult {
+        responses,
+        consumed_capacity: returned_capacity(return_consumed_capacity, consumed_capacity),
+    })
 }
 
 pub(crate) fn execute_transact_write<S>(storage: &mut S, request: TransactWriteRequest) -> Response
 where
     S: Storage,
 {
+    let return_consumed_capacity = request.return_consumed_capacity;
     if request.items.len() > MAX_TRANSACTION_ITEMS {
         return Response::Error(validation_error(format!(
             "TransactWriteItems cannot contain more than {MAX_TRANSACTION_ITEMS} actions"
@@ -189,11 +211,18 @@ where
         return Response::Error(ProtocolError::transaction_canceled(reasons));
     }
 
-    if let Err(error) = apply_writes(storage, writes) {
-        return Response::Error(error);
-    }
+    let consumed_capacity = match apply_writes(storage, writes) {
+        Ok(value) => value,
+        Err(error) => return Response::Error(error),
+    };
 
-    Response::TransactWrite
+    if return_consumed_capacity.should_return() {
+        Response::TransactWriteWithCapacity {
+            consumed_capacity: sum_consumed_capacity(consumed_capacity),
+        }
+    } else {
+        Response::TransactWrite
+    }
 }
 
 fn prepare_transact_write<S>(
@@ -292,10 +321,14 @@ where
     Ok((request.table_name, key, updated_item))
 }
 
-fn apply_writes<S>(storage: &mut S, writes: Vec<PreparedWrite>) -> Result<(), ProtocolError>
+fn apply_writes<S>(
+    storage: &mut S,
+    writes: Vec<PreparedWrite>,
+) -> Result<Vec<ConsumedCapacity>, ProtocolError>
 where
     S: Storage,
 {
+    let mut consumed_capacity = Vec::new();
     for write in writes {
         match write {
             PreparedWrite::Put {
@@ -303,15 +336,31 @@ where
                 key,
                 item,
             } => {
-                storage.put_item(&table_name, key, item)?;
+                if let Some(capacity) = storage.put_item(&table_name, key, item)?.consumed_capacity
+                {
+                    consumed_capacity.push(capacity);
+                }
             }
             PreparedWrite::Delete { table_name, key } => {
-                storage.delete_item(&table_name, &key)?;
+                if let Some(capacity) = storage.delete_item(&table_name, &key)?.consumed_capacity {
+                    consumed_capacity.push(capacity);
+                }
             }
             PreparedWrite::Check => {}
         }
     }
-    Ok(())
+    Ok(consumed_capacity)
+}
+
+fn returned_capacity(
+    return_consumed_capacity: rustdb_protocol::ReturnConsumedCapacity,
+    consumed_capacity: Vec<ConsumedCapacity>,
+) -> Vec<ConsumedCapacity> {
+    if return_consumed_capacity.should_return() {
+        sum_consumed_capacity(consumed_capacity)
+    } else {
+        Vec::new()
+    }
 }
 
 fn project_optional(item: AttributeMap, projection: Option<&[String]>) -> AttributeMap {

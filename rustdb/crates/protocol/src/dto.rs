@@ -4,14 +4,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AttributeMap, AttributeValue, BatchGetRequest, BatchGetResult, BatchGetTableRequest,
-    BatchWriteItem, BatchWriteRequest, BatchWriteResult, ErrorKind, ExpressionContext, IndexKind,
-    IndexProjection, KeyCondition, KeySchema, KeyType, OperationName, ProtocolError, QueryRequest,
-    ReadOptions, ReadResult, Request, Response, ReturnValues, SecondaryIndexDefinition, Select,
-    ShardDescription, ShardIteratorType, SortCondition, StreamDescription, StreamEventName,
-    StreamRecord, StreamRecordsResult, StreamStatus, StreamSummary, StreamViewType,
-    TableDefinition, TableStatus, TimeToLiveDescription, TimeToLiveStatus, TransactGetItem,
-    TransactGetRequest, TransactGetResult, TransactWriteItem, TransactWriteRequest,
-    UpdateItemRequest, UpdateTimeToLiveRequest, UtilityResult,
+    BatchWriteItem, BatchWriteRequest, BatchWriteResult, ConsumedCapacity, ErrorKind,
+    ExpressionContext, IndexKind, IndexProjection, KeyCondition, KeySchema, KeyType, OperationName,
+    ProtocolError, QueryRequest, ReadOptions, ReadResult, Request, Response,
+    ReturnConsumedCapacity, ReturnValues, SecondaryIndexDefinition, Select, ShardDescription,
+    ShardIteratorType, SortCondition, StreamDescription, StreamEventName, StreamRecord,
+    StreamRecordsResult, StreamStatus, StreamSummary, StreamViewType, TableDefinition, TableStatus,
+    TimeToLiveDescription, TimeToLiveStatus, TransactGetItem, TransactGetRequest,
+    TransactGetResult, TransactWriteItem, TransactWriteRequest, UpdateItemRequest,
+    UpdateTimeToLiveRequest, UtilityResult,
 };
 
 pub fn decode_request(operation: &OperationName, body: &str) -> Result<Request, ProtocolError> {
@@ -40,31 +41,40 @@ pub fn decode_request(operation: &OperationName, body: &str) -> Result<Request, 
             let dto: PutItemRequestDto = parse_json(body)?;
             let expression = dto.expression_context();
             let return_values = parse_return_values(dto.return_values.as_deref())?;
+            let return_consumed_capacity =
+                parse_return_consumed_capacity(dto.return_consumed_capacity.as_deref())?;
             Ok(Request::PutItem {
                 table_name: dto.table_name,
                 item: dto.item,
                 condition: dto.condition_expression,
                 expression,
                 return_values,
+                return_consumed_capacity,
             })
         }
         OperationName::GetItem => {
             let dto: KeyedItemRequestDto = parse_json(body)?;
+            let return_consumed_capacity =
+                parse_return_consumed_capacity(dto.return_consumed_capacity.as_deref())?;
             Ok(Request::GetItem {
                 table_name: dto.table_name,
                 key: dto.key,
+                return_consumed_capacity,
             })
         }
         OperationName::DeleteItem => {
             let dto: KeyedItemRequestDto = parse_json(body)?;
             let expression = dto.expression_context();
             let return_values = parse_return_values(dto.return_values.as_deref())?;
+            let return_consumed_capacity =
+                parse_return_consumed_capacity(dto.return_consumed_capacity.as_deref())?;
             Ok(Request::DeleteItem {
                 table_name: dto.table_name,
                 key: dto.key,
                 condition: dto.condition_expression,
                 expression,
                 return_values,
+                return_consumed_capacity,
             })
         }
         OperationName::Scan => {
@@ -185,10 +195,32 @@ pub fn encode_response(_operation: &OperationName, response: &Response) -> serde
             "Item": item
         }),
         Response::Item(None) => serde_json::json!({}),
+        Response::ItemWithCapacity {
+            item,
+            consumed_capacity,
+        } => {
+            let mut value = serde_json::Map::new();
+            if let Some(item) = item {
+                value.insert("Item".to_string(), serde_json::json!(item));
+            }
+            insert_consumed_capacity(&mut value, consumed_capacity.as_ref());
+            serde_json::Value::Object(value)
+        }
         Response::Attributes(Some(item)) => serde_json::json!({
             "Attributes": item
         }),
         Response::Attributes(None) => serde_json::json!({}),
+        Response::AttributesWithCapacity {
+            attributes,
+            consumed_capacity,
+        } => {
+            let mut value = serde_json::Map::new();
+            if let Some(attributes) = attributes {
+                value.insert("Attributes".to_string(), serde_json::json!(attributes));
+            }
+            insert_consumed_capacity(&mut value, consumed_capacity.as_ref());
+            serde_json::Value::Object(value)
+        }
         Response::Items(items) => serde_json::json!({
             "Items": items,
             "Count": items.len(),
@@ -199,6 +231,11 @@ pub fn encode_response(_operation: &OperationName, response: &Response) -> serde
         Response::BatchWrite(result) => encode_batch_write_result(result),
         Response::TransactGet(result) => encode_transact_get_result(result),
         Response::TransactWrite => serde_json::json!({}),
+        Response::TransactWriteWithCapacity { consumed_capacity } => {
+            let mut value = serde_json::Map::new();
+            insert_consumed_capacity_list(&mut value, consumed_capacity);
+            serde_json::Value::Object(value)
+        }
         Response::StreamList(streams) => encode_stream_list(streams),
         Response::StreamDescription(description) => encode_stream_description(description),
         Response::ShardIterator(iterator) => serde_json::json!({
@@ -208,6 +245,11 @@ pub fn encode_response(_operation: &OperationName, response: &Response) -> serde
         Response::TimeToLiveDescription(description) => encode_ttl_description(description),
         Response::Utility(result) => encode_utility_result(result),
         Response::Empty => serde_json::json!({}),
+        Response::EmptyWithCapacity { consumed_capacity } => {
+            let mut value = serde_json::Map::new();
+            insert_consumed_capacity(&mut value, consumed_capacity.as_ref());
+            serde_json::Value::Object(value)
+        }
         Response::Error(error) => error.to_json_value(),
     }
 }
@@ -397,6 +439,7 @@ struct ReadOptionsDto {
     consistent_read: Option<bool>,
     select: Option<String>,
     projection_expression: Option<String>,
+    return_consumed_capacity: Option<String>,
 }
 
 impl ReadOptionsDto {
@@ -449,6 +492,9 @@ impl ReadOptionsDto {
             consistent_read: self.consistent_read.unwrap_or(false),
             select,
             projection,
+            return_consumed_capacity: parse_return_consumed_capacity(
+                self.return_consumed_capacity.as_deref(),
+            )?,
         })
     }
 }
@@ -462,6 +508,7 @@ struct PutItemRequestDto {
     expression_attribute_names: Option<BTreeMap<String, String>>,
     expression_attribute_values: Option<AttributeMap>,
     return_values: Option<String>,
+    return_consumed_capacity: Option<String>,
 }
 
 impl PutItemRequestDto {
@@ -490,6 +537,7 @@ struct KeyedItemRequestDto {
     expression_attribute_names: Option<BTreeMap<String, String>>,
     expression_attribute_values: Option<AttributeMap>,
     return_values: Option<String>,
+    return_consumed_capacity: Option<String>,
 }
 
 impl KeyedItemRequestDto {
@@ -519,6 +567,7 @@ struct UpdateItemRequestDto {
     expression_attribute_names: Option<BTreeMap<String, String>>,
     expression_attribute_values: Option<AttributeMap>,
     return_values: Option<String>,
+    return_consumed_capacity: Option<String>,
 }
 
 impl TryFrom<UpdateItemRequestDto> for Request {
@@ -535,6 +584,9 @@ impl TryFrom<UpdateItemRequestDto> for Request {
                 values: value.expression_attribute_values.unwrap_or_default(),
             },
             return_values: parse_return_values(value.return_values.as_deref())?,
+            return_consumed_capacity: parse_return_consumed_capacity(
+                value.return_consumed_capacity.as_deref(),
+            )?,
         }))
     }
 }
@@ -543,6 +595,7 @@ impl TryFrom<UpdateItemRequestDto> for Request {
 #[serde(rename_all = "PascalCase")]
 struct BatchGetItemRequestDto {
     request_items: BTreeMap<String, BatchGetTableRequestDto>,
+    return_consumed_capacity: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -576,7 +629,12 @@ impl TryFrom<BatchGetItemRequestDto> for Request {
                 },
             );
         }
-        Ok(Request::BatchGetItem(BatchGetRequest { request_items }))
+        Ok(Request::BatchGetItem(BatchGetRequest {
+            request_items,
+            return_consumed_capacity: parse_return_consumed_capacity(
+                value.return_consumed_capacity.as_deref(),
+            )?,
+        }))
     }
 }
 
@@ -584,6 +642,7 @@ impl TryFrom<BatchGetItemRequestDto> for Request {
 #[serde(rename_all = "PascalCase")]
 struct BatchWriteItemRequestDto {
     request_items: BTreeMap<String, Vec<BatchWriteActionDto>>,
+    return_consumed_capacity: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -628,7 +687,12 @@ impl TryFrom<BatchWriteItemRequestDto> for Request {
             }
             request_items.insert(table_name, converted);
         }
-        Ok(Request::BatchWriteItem(BatchWriteRequest { request_items }))
+        Ok(Request::BatchWriteItem(BatchWriteRequest {
+            request_items,
+            return_consumed_capacity: parse_return_consumed_capacity(
+                value.return_consumed_capacity.as_deref(),
+            )?,
+        }))
     }
 }
 
@@ -636,6 +700,7 @@ impl TryFrom<BatchWriteItemRequestDto> for Request {
 #[serde(rename_all = "PascalCase")]
 struct TransactGetItemsRequestDto {
     transact_items: Vec<TransactGetActionDto>,
+    return_consumed_capacity: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -672,7 +737,12 @@ impl TryFrom<TransactGetItemsRequestDto> for Request {
                 projection,
             });
         }
-        Ok(Request::TransactGetItems(TransactGetRequest { items }))
+        Ok(Request::TransactGetItems(TransactGetRequest {
+            items,
+            return_consumed_capacity: parse_return_consumed_capacity(
+                value.return_consumed_capacity.as_deref(),
+            )?,
+        }))
     }
 }
 
@@ -681,6 +751,7 @@ impl TryFrom<TransactGetItemsRequestDto> for Request {
 struct TransactWriteItemsRequestDto {
     transact_items: Vec<TransactWriteActionDto>,
     client_request_token: Option<String>,
+    return_consumed_capacity: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -744,6 +815,9 @@ impl TryFrom<TransactWriteItemsRequestDto> for Request {
         Ok(Request::TransactWriteItems(TransactWriteRequest {
             items,
             client_request_token: value.client_request_token,
+            return_consumed_capacity: parse_return_consumed_capacity(
+                value.return_consumed_capacity.as_deref(),
+            )?,
         }))
     }
 }
@@ -1088,6 +1162,20 @@ fn parse_return_values(value: Option<&str>) -> Result<ReturnValues, ProtocolErro
     }
 }
 
+fn parse_return_consumed_capacity(
+    value: Option<&str>,
+) -> Result<ReturnConsumedCapacity, ProtocolError> {
+    match value.unwrap_or("NONE") {
+        "NONE" => Ok(ReturnConsumedCapacity::None),
+        "TOTAL" => Ok(ReturnConsumedCapacity::Total),
+        "INDEXES" => Ok(ReturnConsumedCapacity::Indexes),
+        other => Err(ProtocolError::new(
+            ErrorKind::ValidationException,
+            format!("Unsupported ReturnConsumedCapacity value: {other}"),
+        )),
+    }
+}
+
 fn encode_read_result(result: &ReadResult) -> serde_json::Value {
     let mut value = serde_json::Map::new();
     if !matches!(result.select, Select::Count) {
@@ -1104,6 +1192,7 @@ fn encode_read_result(result: &ReadResult) -> serde_json::Value {
             serde_json::json!(last_evaluated_key),
         );
     }
+    insert_consumed_capacity(&mut value, result.consumed_capacity.as_ref());
     serde_json::Value::Object(value)
 }
 
@@ -1124,30 +1213,90 @@ fn encode_batch_get_result(result: &BatchGetResult) -> serde_json::Value {
             )
         },
     );
+    insert_consumed_capacity_list(&mut value, &result.consumed_capacity);
     serde_json::Value::Object(value)
 }
 
 fn encode_batch_write_result(result: &BatchWriteResult) -> serde_json::Value {
-    serde_json::json!({
-        "UnprocessedItems": if result.unprocessed_items.is_empty() {
+    let mut value = serde_json::Map::new();
+    value.insert(
+        "UnprocessedItems".to_string(),
+        if result.unprocessed_items.is_empty() {
             serde_json::json!({})
         } else {
-            serde_json::json!(result.unprocessed_items.keys().map(|table| {
-                (table.clone(), serde_json::json!([]))
-            }).collect::<BTreeMap<_, _>>())
-        }
-    })
+            serde_json::json!(
+                result
+                    .unprocessed_items
+                    .keys()
+                    .map(|table| { (table.clone(), serde_json::json!([])) })
+                    .collect::<BTreeMap<_, _>>()
+            )
+        },
+    );
+    insert_consumed_capacity_list(&mut value, &result.consumed_capacity);
+    serde_json::Value::Object(value)
 }
 
 fn encode_transact_get_result(result: &TransactGetResult) -> serde_json::Value {
-    serde_json::json!({
-        "Responses": result.responses.iter().map(|item| {
-            match item {
-                Some(item) => serde_json::json!({ "Item": item }),
-                None => serde_json::json!({}),
-            }
-        }).collect::<Vec<_>>()
-    })
+    let mut value = serde_json::Map::new();
+    value.insert(
+        "Responses".to_string(),
+        serde_json::json!(
+            result
+                .responses
+                .iter()
+                .map(|item| {
+                    match item {
+                        Some(item) => serde_json::json!({ "Item": item }),
+                        None => serde_json::json!({}),
+                    }
+                })
+                .collect::<Vec<_>>()
+        ),
+    );
+    insert_consumed_capacity_list(&mut value, &result.consumed_capacity);
+    serde_json::Value::Object(value)
+}
+
+fn insert_consumed_capacity(
+    value: &mut serde_json::Map<String, serde_json::Value>,
+    consumed_capacity: Option<&ConsumedCapacity>,
+) {
+    if let Some(consumed_capacity) = consumed_capacity {
+        value.insert(
+            "ConsumedCapacity".to_string(),
+            encode_consumed_capacity(consumed_capacity),
+        );
+    }
+}
+
+fn insert_consumed_capacity_list(
+    value: &mut serde_json::Map<String, serde_json::Value>,
+    consumed_capacity: &[ConsumedCapacity],
+) {
+    if !consumed_capacity.is_empty() {
+        value.insert(
+            "ConsumedCapacity".to_string(),
+            serde_json::json!(
+                consumed_capacity
+                    .iter()
+                    .map(encode_consumed_capacity)
+                    .collect::<Vec<_>>()
+            ),
+        );
+    }
+}
+
+fn encode_consumed_capacity(consumed_capacity: &ConsumedCapacity) -> serde_json::Value {
+    let mut value = serde_json::Map::new();
+    if let Some(table_name) = &consumed_capacity.table_name {
+        value.insert("TableName".to_string(), serde_json::json!(table_name));
+    }
+    value.insert(
+        "CapacityUnits".to_string(),
+        serde_json::json!(consumed_capacity.capacity_units),
+    );
+    serde_json::Value::Object(value)
 }
 
 fn encode_stream_list(streams: &[StreamSummary]) -> serde_json::Value {
@@ -1325,6 +1474,7 @@ fn transact_write_action(
                 update.expression_attribute_values,
             ),
             return_values: ReturnValues::None,
+            return_consumed_capacity: ReturnConsumedCapacity::None,
         }));
     }
     if let Some(delete) = action.delete {
@@ -1671,13 +1821,19 @@ mod tests {
         .to_string();
 
         let decoded = decode_request(&OperationName::GetItem, &body).unwrap();
-        let Request::GetItem { table_name, key } = decoded else {
+        let Request::GetItem {
+            table_name,
+            key,
+            return_consumed_capacity,
+        } = decoded
+        else {
             panic!("expected GetItem");
         };
 
         assert_eq!(table_name, "Users");
         assert_eq!(key["pk"], AttributeValue::S("u#1".to_string()));
         assert_eq!(key["sk"], AttributeValue::N("1".to_string()));
+        assert_eq!(return_consumed_capacity, ReturnConsumedCapacity::None);
     }
 
     #[test]
@@ -2019,7 +2175,8 @@ mod tests {
                 "ProjectionExpression": "#pk, profile.city, tags[0]",
                 "ExpressionAttributeNames": {
                     "#pk": "pk"
-                }
+                },
+                "ReturnConsumedCapacity": "TOTAL"
             })
             .to_string(),
         )
@@ -2049,6 +2206,10 @@ mod tests {
             ])
         );
         assert_eq!(options.select, Select::SpecificAttributes);
+        assert_eq!(
+            options.return_consumed_capacity,
+            ReturnConsumedCapacity::Total
+        );
 
         let decoded = decode_request(
             &OperationName::Query,
@@ -2076,6 +2237,45 @@ mod tests {
         assert_eq!(query.options.index_name.as_deref(), Some("GsiByName"));
         assert_eq!(query.options.select, Select::Count);
         assert_eq!(query.options.projection, Some(vec!["name".to_string()]));
+    }
+
+    #[test]
+    fn decodes_return_consumed_capacity_options() {
+        let decoded = decode_request(
+            &OperationName::GetItem,
+            &json!({
+                "TableName": "Users",
+                "Key": {"pk": {"S": "user#1"}},
+                "ReturnConsumedCapacity": "INDEXES"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let Request::GetItem {
+            return_consumed_capacity,
+            ..
+        } = decoded
+        else {
+            panic!("expected GetItem");
+        };
+        assert_eq!(return_consumed_capacity, ReturnConsumedCapacity::Indexes);
+
+        let decoded = decode_request(
+            &OperationName::BatchWriteItem,
+            &json!({
+                "RequestItems": {},
+                "ReturnConsumedCapacity": "TOTAL"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let Request::BatchWriteItem(request) = decoded else {
+            panic!("expected BatchWriteItem");
+        };
+        assert_eq!(
+            request.return_consumed_capacity,
+            ReturnConsumedCapacity::Total
+        );
     }
 
     #[test]
@@ -2132,6 +2332,7 @@ mod tests {
                 scanned_count: 2,
                 last_evaluated_key: Some(item.clone()),
                 select: Select::AllAttributes,
+                consumed_capacity: None,
             }),
         );
 
@@ -2148,6 +2349,7 @@ mod tests {
                 scanned_count: 1,
                 last_evaluated_key: None,
                 select: Select::Count,
+                consumed_capacity: None,
             }),
         );
         assert!(encoded.get("Items").is_none());
@@ -2165,6 +2367,7 @@ mod tests {
             &Response::BatchGet(BatchGetResult {
                 responses: BTreeMap::from([("Users".to_string(), vec![item.clone()])]),
                 unprocessed_keys: BTreeMap::new(),
+                consumed_capacity: Vec::new(),
             }),
         );
         assert_eq!(
@@ -2177,6 +2380,7 @@ mod tests {
             &OperationName::BatchWriteItem,
             &Response::BatchWrite(BatchWriteResult {
                 unprocessed_items: BTreeMap::new(),
+                consumed_capacity: Vec::new(),
             }),
         );
         assert_eq!(encoded, json!({"UnprocessedItems": {}}));
@@ -2185,6 +2389,7 @@ mod tests {
             &OperationName::TransactGetItems,
             &Response::TransactGet(TransactGetResult {
                 responses: vec![Some(item), None],
+                consumed_capacity: Vec::new(),
             }),
         );
         assert_eq!(encoded["Responses"][0]["Item"]["pk"], json!({"S": "u#1"}));
@@ -2194,6 +2399,48 @@ mod tests {
             encode_response(&OperationName::TransactWriteItems, &Response::TransactWrite),
             json!({})
         );
+    }
+
+    #[test]
+    fn encodes_consumed_capacity_responses() {
+        let item = BTreeMap::from([("pk".to_string(), AttributeValue::S("u#1".to_string()))]);
+        let capacity = ConsumedCapacity {
+            table_name: Some("Users".to_string()),
+            capacity_units: 1.0,
+        };
+
+        let encoded = encode_response(
+            &OperationName::GetItem,
+            &Response::ItemWithCapacity {
+                item: Some(item.clone()),
+                consumed_capacity: Some(capacity.clone()),
+            },
+        );
+        assert_eq!(encoded["ConsumedCapacity"]["TableName"], "Users");
+        assert_eq!(encoded["ConsumedCapacity"]["CapacityUnits"], 1.0);
+        assert_eq!(encoded["Item"]["pk"], json!({"S": "u#1"}));
+
+        let encoded = encode_response(
+            &OperationName::Scan,
+            &Response::Read(ReadResult {
+                items: vec![item],
+                count: 1,
+                scanned_count: 1,
+                last_evaluated_key: None,
+                select: Select::AllAttributes,
+                consumed_capacity: Some(capacity.clone()),
+            }),
+        );
+        assert_eq!(encoded["ConsumedCapacity"]["CapacityUnits"], 1.0);
+
+        let encoded = encode_response(
+            &OperationName::BatchWriteItem,
+            &Response::BatchWrite(BatchWriteResult {
+                unprocessed_items: BTreeMap::new(),
+                consumed_capacity: vec![capacity],
+            }),
+        );
+        assert_eq!(encoded["ConsumedCapacity"][0]["TableName"], "Users");
     }
 
     #[test]

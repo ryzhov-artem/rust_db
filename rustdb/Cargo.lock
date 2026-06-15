@@ -428,7 +428,7 @@ dependencies = [
 
 [[package]]
 name = "rustdb-server"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "rustdb-engine",
  "rustdb-http",
