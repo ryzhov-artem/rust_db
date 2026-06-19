@@ -21,6 +21,7 @@ test/*.tar.gz.sha256
 *.sqlite
 *.sqlite3
 reports/
+documents/
 
 # Local research notes
 rustdb/docs/
