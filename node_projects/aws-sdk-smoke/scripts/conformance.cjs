@@ -25,6 +25,11 @@ const {
 } = require("@aws-sdk/client-dynamodb");
 
 const REGION = process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION || "us-east-1";
+const DYNAMO_DIR = path.resolve(__dirname, "../../..");
+const DEFAULT_REPORT_DIR = path.join(DYNAMO_DIR, "documents/reports/conformance");
+const KNOWN_DIVERGENCES_PATH = path.resolve(__dirname, "../known-divergences.json");
+const COMPATIBILITY_WARNING =
+  "Passing these tests means compatibility with the covered test cases only. It does not mean full DynamoDB compatibility.";
 
 class SkipCase extends Error {
   constructor(message) {
@@ -38,57 +43,76 @@ const CASES = [
     id: "tier1-crud-query-scan",
     tier: "tier1",
     description: "table lifecycle plus put/get/delete/query/scan/pagination",
+    operations: [
+      "ListTables",
+      "CreateTable",
+      "DescribeTable",
+      "PutItem",
+      "GetItem",
+      "Query",
+      "Scan",
+      "DeleteTable",
+    ],
     run: runCrudQueryScan,
   },
   {
     id: "tier1-batch",
     tier: "tier1",
     description: "BatchWriteItem and BatchGetItem with projection",
+    operations: ["CreateTable", "BatchWriteItem", "BatchGetItem", "DeleteTable"],
     run: runBatch,
   },
   {
     id: "tier2-indexes",
     tier: "tier2",
     description: "GSI/LSI write maintenance and query behavior",
+    operations: ["CreateTable", "PutItem", "UpdateItem", "Query", "Indexes", "DeleteTable"],
     run: runIndexes,
   },
   {
     id: "tier2-transactions",
     tier: "tier2",
     description: "TransactGetItems, TransactWriteItems, and cancellation reasons",
+    operations: [
+      "CreateTable",
+      "PutItem",
+      "GetItem",
+      "TransactGetItems",
+      "TransactWriteItems",
+      "Expressions",
+      "DeleteTable",
+    ],
     run: runTransactions,
   },
   {
     id: "tier2-ttl",
     tier: "tier2",
     description: "UpdateTimeToLive, DescribeTimeToLive, and RustDB deterministic sweep",
+    operations: ["CreateTable", "PutItem", "GetItem", "TTL", "DeleteTable"],
     run: runTtl,
   },
   {
     id: "tier2-streams",
     tier: "tier2",
     description: "single-shard ListStreams/GetShardIterator/GetRecords smoke path",
+    operations: ["CreateTable", "PutItem", "Streams", "DeleteTable"],
     run: runStreams,
   },
   {
     id: "tier2-partiql",
     tier: "tier2",
     description: "ExecuteStatement smoke path",
+    operations: ["CreateTable", "PutItem", "ExecuteStatement", "DeleteTable"],
     run: runPartiql,
   },
   {
     id: "tier3-validation-duplicate-table",
     tier: "tier3",
     description: "broad duplicate table error class",
+    operations: ["CreateTable", "DeleteTable"],
     run: runDuplicateTableValidation,
   },
 ];
-
-const KNOWN_DIVERGENCES = {
-  rustdb: new Set(["tier2-partiql"]),
-  dynoxide: new Set(["tier2-streams", "tier2-ttl", "tier2-partiql"]),
-  "ddb-local": new Set(["tier2-streams"]),
-};
 
 async function main() {
   const options = parseArgs(process.argv.slice(2));
@@ -99,19 +123,21 @@ async function main() {
 
   const targets = buildTargets(options.targets);
   const selectedCases = CASES.filter((testCase) => options.tiers.has(testCase.tier));
+  const knownDivergences = loadKnownDivergences(options.knownDivergencesPath);
   const results = [];
 
   for (const target of targets) {
     for (const testCase of selectedCases) {
-      const known = KNOWN_DIVERGENCES[target.id]?.has(testCase.id) ?? false;
+      const known = knownDivergenceFor(knownDivergences, target.id, testCase.id);
       if (known && !options.includeKnown) {
         results.push({
           target: target.id,
           endpoint: target.endpoint || "aws",
           case: testCase.id,
           tier: testCase.tier,
+          operations: testCase.operations,
           status: "KNOWN",
-          detail: "documented divergence/backlog; rerun with --include-known to exercise it",
+          detail: known.reason || "documented divergence/backlog; rerun with --include-known to exercise it",
         });
         continue;
       }
@@ -124,6 +150,7 @@ async function main() {
           endpoint: target.endpoint || "aws",
           case: testCase.id,
           tier: testCase.tier,
+          operations: testCase.operations,
           status: "PASS",
           detail: `${Date.now() - started}ms`,
         });
@@ -133,6 +160,7 @@ async function main() {
           endpoint: target.endpoint || "aws",
           case: testCase.id,
           tier: testCase.tier,
+          operations: testCase.operations,
           status: error instanceof SkipCase ? "SKIP" : "FAIL",
           detail: error instanceof SkipCase ? error.message : summarizeError(error),
         });
@@ -140,10 +168,16 @@ async function main() {
     }
   }
 
-  printResults(results);
-  if (options.reportPath) {
-    writeJsonReport(options.reportPath, { generatedAt: new Date().toISOString(), results });
-  }
+  const report = buildReport({
+    generatedAt: new Date().toISOString(),
+    targets,
+    selectedCases,
+    options,
+    results,
+    knownDivergencesPath: options.knownDivergencesPath,
+  });
+  printResults(report);
+  writeReports(report, options);
 
   if (results.some((result) => result.status === "FAIL")) {
     process.exitCode = 1;
@@ -155,6 +189,10 @@ function parseArgs(argv) {
     targets: process.env.CONFORMANCE_TARGETS || "rustdb",
     tiers: process.env.CONFORMANCE_TIERS || "tier1,tier2,tier3",
     reportPath: process.env.CONFORMANCE_REPORT || "",
+    jsonReportPath: process.env.CONFORMANCE_JSON_REPORT || "",
+    mdReportPath: process.env.CONFORMANCE_MD_REPORT || "",
+    reportDir: process.env.CONFORMANCE_REPORT_DIR || DEFAULT_REPORT_DIR,
+    knownDivergencesPath: process.env.CONFORMANCE_KNOWN_DIVERGENCES || KNOWN_DIVERGENCES_PATH,
     includeKnown: process.env.CONFORMANCE_INCLUDE_KNOWN === "1",
     list: false,
   };
@@ -174,6 +212,14 @@ function parseArgs(argv) {
       options.tiers = arg.slice("--tier=".length);
     } else if (arg.startsWith("--report=")) {
       options.reportPath = arg.slice("--report=".length);
+    } else if (arg.startsWith("--json-report=")) {
+      options.jsonReportPath = arg.slice("--json-report=".length);
+    } else if (arg.startsWith("--md-report=")) {
+      options.mdReportPath = arg.slice("--md-report=".length);
+    } else if (arg.startsWith("--report-dir=")) {
+      options.reportDir = arg.slice("--report-dir=".length);
+    } else if (arg.startsWith("--known-divergences=")) {
+      options.knownDivergencesPath = arg.slice("--known-divergences=".length);
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
@@ -191,6 +237,25 @@ function splitList(value) {
     .split(",")
     .map((part) => part.trim())
     .filter(Boolean);
+}
+
+function loadKnownDivergences(filePath) {
+  if (!filePath || !fs.existsSync(filePath)) {
+    return {};
+  }
+  return JSON.parse(fs.readFileSync(filePath, "utf8"));
+}
+
+function knownDivergenceFor(config, targetId, caseId) {
+  const target = config[targetId];
+  if (!target) {
+    return null;
+  }
+  const value = target[caseId];
+  if (!value) {
+    return null;
+  }
+  return typeof value === "string" ? { reason: value } : value;
 }
 
 function buildTargets(targetIds) {
@@ -862,10 +927,106 @@ function printCaseList() {
   }
 }
 
-function printResults(results) {
+function buildReport({ generatedAt, targets, selectedCases, options, results, knownDivergencesPath }) {
+  const targetSummary = summarizeByTarget(results);
+  return {
+    generatedAt,
+    warning: COMPATIBILITY_WARNING,
+    options: {
+      targets: targets.map((target) => target.id),
+      tiers: [...options.tiers],
+      includeKnown: options.includeKnown,
+      knownDivergencesPath: path.relative(DYNAMO_DIR, knownDivergencesPath),
+    },
+    cases: selectedCases.map((testCase) => ({
+      id: testCase.id,
+      tier: testCase.tier,
+      operations: testCase.operations,
+      description: testCase.description,
+    })),
+    summary: {
+      byTarget: targetSummary,
+      byOperation: summarizeByOperation(results),
+    },
+    results,
+  };
+}
+
+function summarizeByTarget(results) {
+  const summary = new Map();
+  for (const result of results) {
+    const current = summary.get(result.target) || emptySummary(result.target);
+    current.total += 1;
+    current[statusKey(result.status)] += 1;
+    summary.set(result.target, current);
+  }
+  return [...summary.values()].map(withPassPercentage);
+}
+
+function summarizeByOperation(results) {
+  const summary = new Map();
+  for (const result of results) {
+    for (const operation of result.operations || ["Unclassified"]) {
+      const key = `${result.target}:${operation}`;
+      const current = summary.get(key) || emptySummary(result.target, operation);
+      current.total += 1;
+      current[statusKey(result.status)] += 1;
+      summary.set(key, current);
+    }
+  }
+  return [...summary.values()].map(withPassPercentage);
+}
+
+function emptySummary(target, operation) {
+  return {
+    target,
+    ...(operation ? { operation } : {}),
+    total: 0,
+    passed: 0,
+    failed: 0,
+    skipped: 0,
+    known: 0,
+    passPercentage: 0,
+  };
+}
+
+function statusKey(status) {
+  switch (status) {
+    case "PASS":
+      return "passed";
+    case "FAIL":
+      return "failed";
+    case "SKIP":
+      return "skipped";
+    case "KNOWN":
+      return "known";
+    default:
+      throw new Error(`Unknown result status: ${status}`);
+  }
+}
+
+function withPassPercentage(summary) {
+  return {
+    ...summary,
+    passPercentage:
+      summary.total === 0 ? 0 : Number(((summary.passed / summary.total) * 100).toFixed(1)),
+  };
+}
+
+function printResults(report) {
+  console.log(COMPATIBILITY_WARNING);
+  console.log("");
+  console.log("| Target | Total | Passed | Failed | Skipped | Known | Pass % |");
+  console.log("| --- | ---: | ---: | ---: | ---: | ---: | ---: |");
+  for (const summary of report.summary.byTarget) {
+    console.log(
+      `| ${summary.target} | ${summary.total} | ${summary.passed} | ${summary.failed} | ${summary.skipped} | ${summary.known} | ${summary.passPercentage} |`,
+    );
+  }
+  console.log("");
   console.log("| Target | Tier | Case | Status | Detail |");
   console.log("| --- | --- | --- | --- | --- |");
-  for (const result of results) {
+  for (const result of report.results) {
     console.log(
       `| ${result.target} | ${result.tier} | ${result.case} | ${result.status} | ${escapeCell(
         result.detail,
@@ -874,9 +1035,64 @@ function printResults(results) {
   }
 }
 
+function writeReports(report, options) {
+  const stamp = report.generatedAt.replaceAll(":", "").replaceAll(".", "");
+  const jsonPath = options.jsonReportPath || options.reportPath || path.join(options.reportDir, `conformance-${stamp}.json`);
+  const mdPath = options.mdReportPath || path.join(options.reportDir, `conformance-${stamp}.md`);
+  writeJsonReport(jsonPath, report);
+  writeMarkdownReport(mdPath, report);
+  console.log("");
+  console.log(`JSON report: ${path.relative(DYNAMO_DIR, jsonPath)}`);
+  console.log(`Markdown report: ${path.relative(DYNAMO_DIR, mdPath)}`);
+}
+
 function writeJsonReport(reportPath, report) {
   fs.mkdirSync(path.dirname(reportPath), { recursive: true });
   fs.writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`);
+}
+
+function writeMarkdownReport(reportPath, report) {
+  fs.mkdirSync(path.dirname(reportPath), { recursive: true });
+  fs.writeFileSync(reportPath, renderMarkdownReport(report));
+}
+
+function renderMarkdownReport(report) {
+  const lines = [
+    "# RustDB Conformance Report",
+    "",
+    `Generated: ${report.generatedAt}`,
+    "",
+    `> ${COMPATIBILITY_WARNING}`,
+    "",
+    "## Target Summary",
+    "",
+    "| Target | Total | Passed | Failed | Skipped | Known | Pass % |",
+    "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ...report.summary.byTarget.map(
+      (summary) =>
+        `| ${summary.target} | ${summary.total} | ${summary.passed} | ${summary.failed} | ${summary.skipped} | ${summary.known} | ${summary.passPercentage} |`,
+    ),
+    "",
+    "## Operation Summary",
+    "",
+    "| Target | Operation | Total | Passed | Failed | Skipped | Known | Pass % |",
+    "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ...report.summary.byOperation.map(
+      (summary) =>
+        `| ${summary.target} | ${summary.operation} | ${summary.total} | ${summary.passed} | ${summary.failed} | ${summary.skipped} | ${summary.known} | ${summary.passPercentage} |`,
+    ),
+    "",
+    "## Case Results",
+    "",
+    "| Target | Tier | Case | Operations | Status | Detail |",
+    "| --- | --- | --- | --- | --- | --- |",
+    ...report.results.map(
+      (result) =>
+        `| ${result.target} | ${result.tier} | ${result.case} | ${(result.operations || []).join(", ")} | ${result.status} | ${escapeCell(result.detail)} |`,
+    ),
+    "",
+  ];
+  return `${lines.join("\n")}\n`;
 }
 
 function escapeCell(value) {

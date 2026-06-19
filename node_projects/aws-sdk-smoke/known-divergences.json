@@ -1,0 +1,23 @@
+{
+  "rustdb": {
+    "tier2-partiql": {
+      "reason": "ExecuteStatement/PartiQL is not implemented yet."
+    }
+  },
+  "dynoxide": {
+    "tier2-streams": {
+      "reason": "Current local comparison target does not expose RustDB's local DynamoDBStreams helper path."
+    },
+    "tier2-ttl": {
+      "reason": "TTL deterministic sweep in this harness uses RustDB-specific local behavior."
+    },
+    "tier2-partiql": {
+      "reason": "PartiQL coverage varies by local target; keep as known until compared explicitly."
+    }
+  },
+  "ddb-local": {
+    "tier2-streams": {
+      "reason": "DynamoDB Local does not provide DynamoDB Streams."
+    }
+  }
+}
