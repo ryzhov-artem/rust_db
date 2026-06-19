@@ -395,7 +395,7 @@ dependencies = [
 
 [[package]]
 name = "rustdb-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rustdb-protocol",
  "rustdb-storage",
@@ -404,7 +404,7 @@ dependencies = [
 
 [[package]]
 name = "rustdb-http"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "rustdb-engine",
@@ -419,7 +419,7 @@ dependencies = [
 
 [[package]]
 name = "rustdb-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "serde",
@@ -428,7 +428,7 @@ dependencies = [
 
 [[package]]
 name = "rustdb-server"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "rustdb-engine",
  "rustdb-http",
@@ -441,14 +441,14 @@ dependencies = [
 
 [[package]]
 name = "rustdb-storage"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rustdb-protocol",
 ]
 
 [[package]]
 name = "rustdb-storage-memory"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rustdb-protocol",
  "rustdb-storage",
@@ -456,7 +456,7 @@ dependencies = [
 
 [[package]]
 name = "rustdb-storage-sqlite"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rusqlite",
  "rustdb-protocol",
