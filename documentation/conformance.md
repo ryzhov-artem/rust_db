@@ -66,3 +66,20 @@ DDB_LOCAL_ENDPOINT=http://localhost:8000
 ```
 
 The local runner uses `CONFORMANCE_TARGETS`. The external wrapper uses `CONFORMANCE_TARGET`.
+
+## Recommended CI Shape
+
+Keep default PR checks fast:
+
+```bash
+cargo fmt --check
+cargo check --workspace
+cargo test --workspace
+scripts/start-rustdb.sh
+cd node_projects/aws-sdk-smoke
+npm ci
+npm run test:rustdb
+npm run conformance:rustdb
+```
+
+Run the external conformance suite manually or nightly until its Node 24 requirement and runtime cost are acceptable for every PR.
