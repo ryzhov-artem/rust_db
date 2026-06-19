@@ -1,6 +1,7 @@
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
-const { spawn } = require("node:child_process");
+const { execFile, spawn } = require("node:child_process");
 
 const {
   BatchGetItemCommand,
@@ -21,6 +22,9 @@ const {
 
 const REGION = process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION || "us-east-1";
 const DYNAMO_DIR = path.resolve(__dirname, "../../..");
+const DEFAULT_REPORT_DIR = path.join(DYNAMO_DIR, "documents/reports/benchmarks");
+const BENCHMARK_WARNING =
+  "Benchmark numbers are local-environment measurements for the selected cases only. They are not a general DynamoDB compatibility or production-performance claim.";
 
 const OPERATION_ORDER = [
   "PutItem",
@@ -46,6 +50,8 @@ async function main() {
   const targets = buildTargets(options.targets);
   const report = {
     generatedAt: new Date().toISOString(),
+    warning: BENCHMARK_WARNING,
+    environment: collectEnvironment(targets),
     options: {
       targets: options.targets,
       operations: options.operations,
@@ -53,6 +59,7 @@ async function main() {
       iterations: options.iterations,
       concurrency: options.concurrency,
       batchSize: options.batchSize,
+      reportDir: options.reportDir,
     },
     startup: [],
     operations: [],
@@ -68,9 +75,8 @@ async function main() {
     printOperationResults(report.operations);
   }
 
-  if (options.reportPath) {
-    writeJsonReport(options.reportPath, report);
-  }
+  const writtenReports = writeReports(report, options);
+  printWrittenReports(writtenReports);
 
   const failed =
     report.startup.some((result) => result.status === "FAIL") ||
@@ -88,7 +94,9 @@ function parseArgs(argv) {
     iterations: integerEnv("BENCH_ITERATIONS", 500),
     concurrency: integerEnv("BENCH_CONCURRENCY", 1),
     batchSize: integerEnv("BENCH_BATCH_SIZE", 5),
-    reportPath: process.env.BENCH_REPORT || "",
+    reportDir: process.env.BENCH_REPORT_DIR || DEFAULT_REPORT_DIR,
+    jsonReportPath: process.env.BENCH_JSON_REPORT || process.env.BENCH_REPORT || "",
+    mdReportPath: process.env.BENCH_MD_REPORT || "",
     startupOnly: process.env.BENCH_STARTUP === "1",
     includeStartup: process.env.BENCH_INCLUDE_STARTUP === "1",
     startupTimeoutMs: integerEnv("BENCH_STARTUP_TIMEOUT_MS", 30_000),
@@ -119,7 +127,13 @@ function parseArgs(argv) {
     } else if (arg.startsWith("--batch-size=")) {
       options.batchSize = parsePositiveInt(arg.slice("--batch-size=".length), "batch-size");
     } else if (arg.startsWith("--report=")) {
-      options.reportPath = arg.slice("--report=".length);
+      options.jsonReportPath = arg.slice("--report=".length);
+    } else if (arg.startsWith("--json-report=")) {
+      options.jsonReportPath = arg.slice("--json-report=".length);
+    } else if (arg.startsWith("--md-report=")) {
+      options.mdReportPath = arg.slice("--md-report=".length);
+    } else if (arg.startsWith("--report-dir=")) {
+      options.reportDir = arg.slice("--report-dir=".length);
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
@@ -161,6 +175,12 @@ function buildTargets(targetIds) {
           endpoint: process.env.RUSTDB_ENDPOINT || "http://127.0.0.1:8002",
           port: Number.parseInt(process.env.RUSTDB_PORT || "8002", 10),
           runScript: path.join(DYNAMO_DIR, "test/bin/run-rustdb.sh"),
+          binaryCandidates: [
+            path.join(DYNAMO_DIR, "rustdb/target/release/rustdb-server"),
+            path.join(DYNAMO_DIR, "rustdb/target/debug/rustdb-server"),
+            path.join(DYNAMO_DIR, "target/release/rustdb-server"),
+            path.join(DYNAMO_DIR, "target/debug/rustdb-server"),
+          ],
         };
       case "dynoxide":
         return {
@@ -168,6 +188,7 @@ function buildTargets(targetIds) {
           endpoint: process.env.DYNOXIDE_ENDPOINT || "http://127.0.0.1:8001",
           port: Number.parseInt(process.env.DYNOXIDE_PORT || "8001", 10),
           runScript: path.join(DYNAMO_DIR, "test/bin/run-dynoxide.sh"),
+          binaryCandidates: [path.join(DYNAMO_DIR, "test/dynoxide-bin/dynoxide")],
         };
       case "ddb-local":
         return {
@@ -175,6 +196,7 @@ function buildTargets(targetIds) {
           endpoint: process.env.DDB_LOCAL_ENDPOINT || "http://127.0.0.1:8000",
           port: Number.parseInt(process.env.DDB_LOCAL_PORT || "8000", 10),
           runScript: path.join(DYNAMO_DIR, "test/bin/run-dynamodb-local.sh"),
+          binaryCandidates: [path.join(DYNAMO_DIR, "test/dynamodb-local/DynamoDBLocal.jar")],
         };
       default:
         throw new Error(`Unknown target id: ${id}`);
@@ -192,6 +214,32 @@ function clientFor(target) {
     },
     maxAttempts: 1,
   });
+}
+
+function collectEnvironment(targets) {
+  return {
+    node: process.version,
+    platform: process.platform,
+    arch: process.arch,
+    osRelease: os.release(),
+    cpuCount: os.cpus().length,
+    region: REGION,
+    cwd: DYNAMO_DIR,
+    targets: targets.map((target) => ({
+      id: target.id,
+      endpoint: target.endpoint,
+      runScript: target.runScript,
+      binary: targetBinaryMetadata(target),
+    })),
+  };
+}
+
+function targetBinaryMetadata(target) {
+  const binaryPath = resolveFirstExisting(target.binaryCandidates ?? []);
+  return {
+    path: binaryPath,
+    sizeBytes: binaryPath ? fileSizeBytes(binaryPath) : null,
+  };
 }
 
 async function runOperationBenchmarks(targets, options) {
@@ -717,11 +765,17 @@ async function measureStartup(target, options) {
 
   try {
     await waitForEndpoint(target, options.startupTimeoutMs, child);
+    const startupMs = nsToMs(nowNs() - started);
+    const idleRssBytes = await rssBytesForPid(child.pid);
+    const binary = targetBinaryMetadata(target);
     return {
       target: target.id,
       endpoint: target.endpoint,
       status: "PASS",
-      startupMs: nsToMs(nowNs() - started),
+      startupMs,
+      idleRssBytes,
+      binarySizeBytes: binary.sizeBytes,
+      binaryPath: binary.path,
       detail: "first ListTables succeeded",
     };
   } finally {
@@ -794,6 +848,31 @@ function keepTail(value) {
   return value.length > 4_000 ? value.slice(value.length - 4_000) : value;
 }
 
+function resolveFirstExisting(candidates) {
+  return candidates.find((candidate) => fs.existsSync(candidate)) ?? null;
+}
+
+function fileSizeBytes(filePath) {
+  try {
+    return fs.statSync(filePath).size;
+  } catch {
+    return null;
+  }
+}
+
+function rssBytesForPid(pid) {
+  return new Promise((resolve) => {
+    execFile("ps", ["-o", "rss=", "-p", String(pid)], { timeout: 1_000 }, (error, stdout) => {
+      if (error) {
+        resolve(null);
+        return;
+      }
+      const rssKb = Number.parseInt(stdout.trim().split(/\s+/)[0] ?? "", 10);
+      resolve(Number.isFinite(rssKb) ? rssKb * 1024 : null);
+    });
+  });
+}
+
 async function waitForTableActive(client, tableName) {
   for (let attempt = 0; attempt < 40; attempt += 1) {
     const described = await client.send(new DescribeTableCommand({ TableName: tableName }));
@@ -822,12 +901,14 @@ function printOperationResults(results) {
 }
 
 function printStartupResults(results) {
-  console.log("| Target | Endpoint | Status | Startup | Detail |");
-  console.log("| --- | --- | --- | ---: | --- |");
+  console.log("| Target | Endpoint | Status | Startup | Idle RSS | Binary | Detail |");
+  console.log("| --- | --- | --- | ---: | ---: | ---: | --- |");
   for (const result of results) {
     console.log(
       `| ${result.target} | ${result.endpoint} | ${result.status} | ${formatMs(
         result.startupMs,
+      )} | ${formatBytes(result.idleRssBytes)} | ${formatBytes(
+        result.binarySizeBytes,
       )} | ${escapeCell(result.detail)} |`,
     );
   }
@@ -844,9 +925,117 @@ function printList() {
   }
 }
 
-function writeJsonReport(reportPath, report) {
-  fs.mkdirSync(path.dirname(reportPath), { recursive: true });
-  fs.writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`);
+function writeReports(report, options) {
+  let jsonReportPath = options.jsonReportPath;
+  let mdReportPath = options.mdReportPath;
+  if (!jsonReportPath && !mdReportPath) {
+    const base = path.join(options.reportDir, `benchmark-${timestampForFile(report.generatedAt)}`);
+    jsonReportPath = `${base}.json`;
+    mdReportPath = `${base}.md`;
+  }
+
+  const written = [];
+  if (jsonReportPath) {
+    fs.mkdirSync(path.dirname(jsonReportPath), { recursive: true });
+    fs.writeFileSync(jsonReportPath, `${JSON.stringify(report, null, 2)}\n`);
+    written.push(jsonReportPath);
+  }
+  if (mdReportPath) {
+    fs.mkdirSync(path.dirname(mdReportPath), { recursive: true });
+    fs.writeFileSync(mdReportPath, renderMarkdownReport(report));
+    written.push(mdReportPath);
+  }
+  return written;
+}
+
+function renderMarkdownReport(report) {
+  const lines = [
+    "# RustDB Benchmark Report",
+    "",
+    `Generated: ${report.generatedAt}`,
+    "",
+    `> ${report.warning}`,
+    "",
+    "## Environment",
+    "",
+    "| Field | Value |",
+    "| --- | --- |",
+    `| Node | ${escapeCell(report.environment.node)} |`,
+    `| Platform | ${escapeCell(`${report.environment.platform}/${report.environment.arch}`)} |`,
+    `| OS release | ${escapeCell(report.environment.osRelease)} |`,
+    `| CPU count | ${report.environment.cpuCount} |`,
+    `| Region | ${escapeCell(report.environment.region)} |`,
+    `| Working directory | ${escapeCell(report.environment.cwd)} |`,
+    "",
+    "## Targets",
+    "",
+    "| Target | Endpoint | Binary | Size | Run script |",
+    "| --- | --- | --- | ---: | --- |",
+  ];
+
+  for (const target of report.environment.targets) {
+    lines.push(
+      `| ${target.id} | ${target.endpoint} | ${escapeCell(target.binary.path ?? "")} | ${formatBytes(
+        target.binary.sizeBytes,
+      )} | ${escapeCell(target.runScript)} |`,
+    );
+  }
+
+  if (report.startup.length > 0) {
+    lines.push(
+      "",
+      "## Startup",
+      "",
+      "| Target | Endpoint | Status | Startup | Idle RSS | Binary | Detail |",
+      "| --- | --- | --- | ---: | ---: | ---: | --- |",
+    );
+    for (const result of report.startup) {
+      lines.push(
+        `| ${result.target} | ${result.endpoint} | ${result.status} | ${formatMs(
+          result.startupMs,
+        )} | ${formatBytes(result.idleRssBytes)} | ${formatBytes(
+          result.binarySizeBytes,
+        )} | ${escapeCell(result.detail)} |`,
+      );
+    }
+  }
+
+  if (report.operations.length > 0) {
+    lines.push(
+      "",
+      "## Operations",
+      "",
+      "| Target | Operation | Iterations | Errors | Ops/sec | p50 | p95 | p99 | Mean | Detail |",
+      "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+    );
+    for (const result of report.operations) {
+      lines.push(
+        `| ${result.target} | ${result.operation} | ${result.iterations ?? ""} | ${
+          result.errors ?? ""
+        } | ${formatNumber(result.opsPerSec)} | ${formatMs(result.p50Ms)} | ${formatMs(
+          result.p95Ms,
+        )} | ${formatMs(result.p99Ms)} | ${formatMs(result.meanMs)} | ${escapeCell(
+          result.detail ?? result.status,
+        )} |`,
+      );
+    }
+  }
+
+  return `${lines.join("\n")}\n`;
+}
+
+function printWrittenReports(paths) {
+  if (paths.length === 0) {
+    return;
+  }
+  console.log("\nReports:");
+  for (const reportPath of paths) {
+    console.log(`  ${reportPath}`);
+  }
+}
+
+function timestampForFile(value) {
+  return value.replace(/[:.]/g, "-");
 }
 
 function sanitizeName(value) {
@@ -886,6 +1075,20 @@ function formatNumber(value) {
 
 function formatMs(value) {
   return Number.isFinite(value) ? `${value.toFixed(3)}ms` : "";
+}
+
+function formatBytes(value) {
+  if (!Number.isFinite(value) || value <= 0) {
+    return "";
+  }
+  const units = ["B", "KiB", "MiB", "GiB"];
+  let scaled = value;
+  let unit = 0;
+  while (scaled >= 1024 && unit < units.length - 1) {
+    scaled /= 1024;
+    unit += 1;
+  }
+  return `${scaled.toFixed(unit === 0 ? 0 : 1)} ${units[unit]}`;
 }
 
 function escapeCell(value) {

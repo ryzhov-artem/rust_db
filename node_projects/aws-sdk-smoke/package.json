@@ -16,7 +16,9 @@
     "bench": "node scripts/benchmark.cjs",
     "bench:rustdb": "BENCH_TARGETS=rustdb node scripts/benchmark.cjs",
     "bench:local": "BENCH_TARGETS=rustdb,dynoxide,ddb-local node scripts/benchmark.cjs",
-    "bench:startup": "node scripts/benchmark.cjs --startup"
+    "bench:startup": "node scripts/benchmark.cjs --startup",
+    "report:conformance": "node scripts/conformance.cjs",
+    "report:benchmarks": "node scripts/benchmark.cjs --include-startup"
   },
   "dependencies": {
     "@aws-sdk/client-dynamodb": "^3.0.0",
