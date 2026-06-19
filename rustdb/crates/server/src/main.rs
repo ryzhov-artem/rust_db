@@ -10,6 +10,20 @@ use tokio::net::TcpListener;
 
 const REPOSITORY_URL: &str = "https://github.com/ryzhov-artem/rust_db";
 const WEBSITE_URL: &str = "https://www.ryzhov.website/";
+const BANNER_ART: &str = r#"
+ ____                 _
+|  _ \ _   _ _____| |__   _____   __
+| |_) | | | |_  / _` | '_ \ / _ \ \ / /
+|  _ <| |_| |/ / (_| | | | | (_) \ V /
+|_| \_\\__,_/___\__, |_| |_|\___/ \_/
+                |___/
+
+ ____            _   ____  ____
+|  _ \ _   _ ___| |_|  _ \| __ )
+| |_) | | | / __| __| | | |  _ \
+|  _ <| |_| \__ \ |_| |_| | |_) |
+|_| \_\\__,_|___/\__|____/|____/
+"#;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -212,6 +226,8 @@ fn startup_banner(
         .unwrap_or_default();
     format!(
         "\
+{BANNER_ART}
+Runtime Edition
 RustDB {} by Ryzhov
 DynamoDB-compatible local test server
 Repository: {REPOSITORY_URL}
@@ -304,5 +320,30 @@ mod tests {
         assert!(version.contains(env!("CARGO_PKG_VERSION")));
         assert!(version.contains(REPOSITORY_URL));
         assert!(version.contains(WEBSITE_URL));
+        assert!(!help.contains(BANNER_ART));
+        assert!(!version.contains(BANNER_ART));
+    }
+
+    #[test]
+    fn startup_banner_includes_art_and_runtime_details() {
+        let actual_addr = "127.0.0.1:8002".parse().unwrap();
+        let banner = startup_banner(
+            actual_addr,
+            "sqlite",
+            CompatMode::AwsSdk,
+            Some("data.sqlite"),
+        );
+
+        assert!(banner.contains(BANNER_ART));
+        assert!(banner.contains("Runtime Edition"));
+        assert!(banner.contains("RustDB"));
+        assert!(banner.contains("Ryzhov"));
+        assert!(banner.contains("DynamoDB-compatible local test server"));
+        assert!(banner.contains(REPOSITORY_URL));
+        assert!(banner.contains(WEBSITE_URL));
+        assert!(banner.contains("Listening:  http://127.0.0.1:8002"));
+        assert!(banner.contains("Storage:    sqlite"));
+        assert!(banner.contains("Database:   data.sqlite"));
+        assert!(banner.contains("Compat:     aws-sdk"));
     }
 }
