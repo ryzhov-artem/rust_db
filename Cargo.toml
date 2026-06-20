@@ -11,9 +11,21 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.85"
 
+[features]
+default = []
+cli = [
+    "dep:clap",
+    "dep:serde_json",
+]
+
 [[bin]]
 name = "rustdb-server"
 path = "rustdb/crates/server/src/main.rs"
+
+[[bin]]
+name = "rustdbctl"
+path = "rustdb/crates/cli/src/main.rs"
+required-features = ["cli"]
 
 [dependencies]
 rustdb-engine = { path = "rustdb/crates/engine" }
@@ -25,3 +37,5 @@ rustdb-storage-sqlite = { path = "rustdb/crates/storage-sqlite" }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+clap = { version = "4", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
