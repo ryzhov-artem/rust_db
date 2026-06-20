@@ -62,10 +62,10 @@ async fn serve_command(cli: Cli) -> Result<(), Box<dyn Error>> {
     let addr = local_addr(&cli.host, cli.port)?;
     let listener = TcpListener::bind(addr).await?;
     let actual_addr = listener.local_addr()?;
-    let config = HttpConfig { compat: cli.compat };
     let observability = ObservabilityHandle::new(cli.observability_config())?;
 
     if let Some(db_path) = cli.db_path.as_deref() {
+        let config = http_config(&cli, &observability, actual_addr, "sqlite");
         emit_server_started(
             &observability,
             actual_addr,
@@ -87,6 +87,7 @@ async fn serve_command(cli: Cli) -> Result<(), Box<dyn Error>> {
         );
         serve_serial(listener, engine, config).await?;
     } else {
+        let config = http_config(&cli, &observability, actual_addr, "memory");
         emit_server_started(
             &observability,
             actual_addr,
@@ -109,6 +110,22 @@ async fn serve_command(cli: Cli) -> Result<(), Box<dyn Error>> {
     }
 
     Ok(())
+}
+
+fn http_config(
+    cli: &Cli,
+    observability: &ObservabilityHandle,
+    actual_addr: std::net::SocketAddr,
+    storage: &str,
+) -> HttpConfig {
+    HttpConfig::new(cli.compat)
+        .with_observability(observability.clone())
+        .with_admin_api(cli.admin_api)
+        .with_runtime_metadata(
+            env!("CARGO_PKG_VERSION"),
+            storage,
+            Some(format!("http://{actual_addr}")),
+        )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

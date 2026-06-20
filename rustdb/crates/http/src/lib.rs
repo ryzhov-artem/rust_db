@@ -1,15 +1,20 @@
 use std::net::SocketAddr;
 use std::str;
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response as HttpResponse};
 use axum::routing::get;
 use rustdb_engine::{AccessMode, Engine, request_access_mode};
+use rustdb_observability::{
+    EventKind, EventLevel, EventStatus, ObservabilityHandle, OperationAccessMode, RustDbEvent,
+    elapsed_ms,
+};
 use rustdb_protocol::{
     ErrorKind, OperationName, ProtocolError, Target, decode_request, encode_response,
 };
@@ -23,6 +28,7 @@ const DYNAMODB_JSON_CONTENT_TYPE: &str = "application/x-amz-json-1.0";
 const JSON_CONTENT_TYPE: &str = "application/json";
 const X_AMZ_TARGET: &str = "x-amz-target";
 const X_AMZ_DATE: &str = "x-amz-date";
+const DEFAULT_SERVICE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompatMode {
@@ -40,22 +46,59 @@ impl CompatMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct HttpConfig {
     pub compat: CompatMode,
+    pub observability: ObservabilityHandle,
+    pub admin_api: bool,
+    pub service_version: String,
+    pub storage: String,
+    pub address: Option<String>,
 }
 
 impl HttpConfig {
+    pub fn new(compat: CompatMode) -> Self {
+        Self {
+            compat,
+            ..Self::aws_sdk()
+        }
+    }
+
     pub fn aws_sdk() -> Self {
         Self {
             compat: CompatMode::AwsSdk,
+            observability: ObservabilityHandle::disabled(),
+            admin_api: false,
+            service_version: DEFAULT_SERVICE_VERSION.to_string(),
+            storage: "memory".to_string(),
+            address: None,
         }
     }
 
     pub fn fast_tests() -> Self {
-        Self {
-            compat: CompatMode::FastTests,
-        }
+        Self::new(CompatMode::FastTests)
+    }
+
+    pub fn with_observability(mut self, observability: ObservabilityHandle) -> Self {
+        self.observability = observability;
+        self
+    }
+
+    pub fn with_admin_api(mut self, admin_api: bool) -> Self {
+        self.admin_api = admin_api;
+        self
+    }
+
+    pub fn with_runtime_metadata(
+        mut self,
+        service_version: impl Into<String>,
+        storage: impl Into<String>,
+        address: Option<String>,
+    ) -> Self {
+        self.service_version = service_version.into();
+        self.storage = storage.into();
+        self.address = address;
+        self
     }
 }
 
@@ -103,7 +146,7 @@ impl<S> Clone for AppState<S> {
     fn clone(&self) -> Self {
         Self {
             engine: Arc::clone(&self.engine),
-            config: self.config,
+            config: self.config.clone(),
         }
     }
 }
@@ -112,7 +155,7 @@ impl<S> Clone for SerialAppState<S> {
     fn clone(&self) -> Self {
         Self {
             engine: Arc::clone(&self.engine),
-            config: self.config,
+            config: self.config.clone(),
         }
     }
 }
@@ -121,12 +164,13 @@ pub fn router<S>(engine: Engine<S>, config: HttpConfig) -> Router
 where
     S: Storage + Send + Sync + 'static,
 {
+    let admin_api = config.admin_api;
     let state = AppState {
         engine: Arc::new(RwLock::new(engine)),
         config,
     };
 
-    Router::new()
+    let router = Router::new()
         .route("/", get(health).post(dynamodb).options(preflight))
         .layer(
             CorsLayer::new()
@@ -134,20 +178,31 @@ where
                 .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
                 .allow_headers(Any),
         )
-        .layer(TraceLayer::new_for_http())
-        .with_state(state)
+        .layer(TraceLayer::new_for_http());
+
+    let router = if admin_api {
+        router
+            .route("/_rustdb/admin/health", get(admin_health))
+            .route("/_rustdb/admin/metrics", get(admin_metrics))
+            .route("/_rustdb/admin/events", get(admin_events))
+    } else {
+        router
+    };
+
+    router.with_state(state)
 }
 
 pub fn serial_router<S>(engine: Engine<S>, config: HttpConfig) -> Router
 where
     S: Storage + Send + 'static,
 {
+    let admin_api = config.admin_api;
     let state = SerialAppState {
         engine: Arc::new(Mutex::new(engine)),
         config,
     };
 
-    Router::new()
+    let router = Router::new()
         .route("/", get(health).post(dynamodb_serial).options(preflight))
         .layer(
             CorsLayer::new()
@@ -155,8 +210,18 @@ where
                 .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
                 .allow_headers(Any),
         )
-        .layer(TraceLayer::new_for_http())
-        .with_state(state)
+        .layer(TraceLayer::new_for_http());
+
+    let router = if admin_api {
+        router
+            .route("/_rustdb/admin/health", get(admin_health_serial))
+            .route("/_rustdb/admin/metrics", get(admin_metrics_serial))
+            .route("/_rustdb/admin/events", get(admin_events_serial))
+    } else {
+        router
+    };
+
+    router.with_state(state)
 }
 
 pub async fn serve<S>(
@@ -196,6 +261,57 @@ async fn preflight() -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
+async fn admin_health<S>(State(state): State<AppState<S>>) -> HttpResponse {
+    admin_health_response(&state.config)
+}
+
+async fn admin_metrics<S>(State(state): State<AppState<S>>) -> HttpResponse {
+    admin_json_response(state.config.observability.metrics().snapshot())
+}
+
+async fn admin_events<S>(
+    State(state): State<AppState<S>>,
+    Query(query): Query<std::collections::BTreeMap<String, String>>,
+) -> HttpResponse {
+    admin_events_response(&state.config, &query)
+}
+
+async fn admin_health_serial<S>(State(state): State<SerialAppState<S>>) -> HttpResponse {
+    admin_health_response(&state.config)
+}
+
+async fn admin_metrics_serial<S>(State(state): State<SerialAppState<S>>) -> HttpResponse {
+    admin_json_response(state.config.observability.metrics().snapshot())
+}
+
+async fn admin_events_serial<S>(
+    State(state): State<SerialAppState<S>>,
+    Query(query): Query<std::collections::BTreeMap<String, String>>,
+) -> HttpResponse {
+    admin_events_response(&state.config, &query)
+}
+
+fn admin_health_response(config: &HttpConfig) -> HttpResponse {
+    admin_json_response(config.observability.health_snapshot(
+        config.service_version.clone(),
+        config.storage.clone(),
+        compat_name(config.compat).to_string(),
+        config.address.clone(),
+        config.admin_api,
+    ))
+}
+
+fn admin_events_response(
+    config: &HttpConfig,
+    query: &std::collections::BTreeMap<String, String>,
+) -> HttpResponse {
+    let limit = query
+        .get("limit")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(100);
+    admin_json_response(config.observability.events_snapshot(limit))
+}
+
 async fn dynamodb<S>(
     State(state): State<AppState<S>>,
     headers: HeaderMap,
@@ -204,19 +320,84 @@ async fn dynamodb<S>(
 where
     S: Storage + Send + 'static,
 {
-    let (operation, request) = match decode_http_request(&headers, &body, state.config) {
+    let request_id = state.config.observability.next_request_id();
+    let started = Instant::now();
+    let operation_hint = operation_hint(&headers);
+    let body_size = body.len();
+    let content_type = optional_header_to_string(&headers, CONTENT_TYPE.as_str());
+    emit_http_started(
+        &state.config,
+        &request_id,
+        operation_hint.as_deref(),
+        content_type.as_deref(),
+        body_size,
+    );
+
+    let (operation, request) = match decode_http_request(&headers, &body, &state.config) {
         Ok(value) => value,
-        Err(error) => return error_response(error),
+        Err(error) => {
+            let status = error.status_code();
+            emit_decode_failed(
+                &state.config,
+                &request_id,
+                operation_hint.as_deref(),
+                &error,
+            );
+            let (response, response_size) = error_response_with_size(error.clone());
+            emit_http_finished(
+                &state.config,
+                &request_id,
+                operation_hint.as_deref().unwrap_or("Unknown"),
+                None,
+                EventStatus::Error,
+                status,
+                elapsed_ms(started),
+                response_size,
+                Some(error.kind.aws_name()),
+            );
+            return response;
+        }
     };
 
+    let access_mode = request_access_mode(&request);
     let response = match request_access_mode(&request) {
         AccessMode::ReadOnly => state.engine.read().await.execute_read(request),
         AccessMode::WriteExclusive => state.engine.write().await.execute_write(request),
     };
 
     match response {
-        rustdb_protocol::Response::Error(error) => error_response(error),
-        response => json_response(StatusCode::OK, encode_response(&operation, &response)),
+        rustdb_protocol::Response::Error(error) => {
+            let status = error.status_code();
+            let (response, response_size) = error_response_with_size(error.clone());
+            emit_http_finished(
+                &state.config,
+                &request_id,
+                operation_label(&operation),
+                Some(access_mode),
+                EventStatus::Error,
+                status,
+                elapsed_ms(started),
+                response_size,
+                Some(error.kind.aws_name()),
+            );
+            response
+        }
+        response => {
+            let (response, response_size) =
+                json_response_with_size(StatusCode::OK, encode_response(&operation, &response));
+            emit_http_finished(
+                &state.config,
+                &request_id,
+                operation_label(&operation),
+                Some(access_mode),
+                EventStatus::Ok,
+                200,
+                elapsed_ms(started),
+                response_size,
+                None,
+            );
+            response
+        }
     }
 }
 
@@ -228,23 +409,88 @@ async fn dynamodb_serial<S>(
 where
     S: Storage + Send + 'static,
 {
-    let (operation, request) = match decode_http_request(&headers, &body, state.config) {
+    let request_id = state.config.observability.next_request_id();
+    let started = Instant::now();
+    let operation_hint = operation_hint(&headers);
+    let body_size = body.len();
+    let content_type = optional_header_to_string(&headers, CONTENT_TYPE.as_str());
+    emit_http_started(
+        &state.config,
+        &request_id,
+        operation_hint.as_deref(),
+        content_type.as_deref(),
+        body_size,
+    );
+
+    let (operation, request) = match decode_http_request(&headers, &body, &state.config) {
         Ok(value) => value,
-        Err(error) => return error_response(error),
+        Err(error) => {
+            let status = error.status_code();
+            emit_decode_failed(
+                &state.config,
+                &request_id,
+                operation_hint.as_deref(),
+                &error,
+            );
+            let (response, response_size) = error_response_with_size(error.clone());
+            emit_http_finished(
+                &state.config,
+                &request_id,
+                operation_hint.as_deref().unwrap_or("Unknown"),
+                None,
+                EventStatus::Error,
+                status,
+                elapsed_ms(started),
+                response_size,
+                Some(error.kind.aws_name()),
+            );
+            return response;
+        }
     };
 
+    let access_mode = request_access_mode(&request);
     let response = state.engine.lock().await.execute(request);
 
     match response {
-        rustdb_protocol::Response::Error(error) => error_response(error),
-        response => json_response(StatusCode::OK, encode_response(&operation, &response)),
+        rustdb_protocol::Response::Error(error) => {
+            let status = error.status_code();
+            let (response, response_size) = error_response_with_size(error.clone());
+            emit_http_finished(
+                &state.config,
+                &request_id,
+                operation_label(&operation),
+                Some(access_mode),
+                EventStatus::Error,
+                status,
+                elapsed_ms(started),
+                response_size,
+                Some(error.kind.aws_name()),
+            );
+            response
+        }
+        response => {
+            let (response, response_size) =
+                json_response_with_size(StatusCode::OK, encode_response(&operation, &response));
+            emit_http_finished(
+                &state.config,
+                &request_id,
+                operation_label(&operation),
+                Some(access_mode),
+                EventStatus::Ok,
+                200,
+                elapsed_ms(started),
+                response_size,
+                None,
+            );
+            response
+        }
     }
 }
 
 fn decode_http_request(
     headers: &HeaderMap,
     body: &[u8],
-    config: HttpConfig,
+    config: &HttpConfig,
 ) -> Result<(OperationName, rustdb_protocol::Request), ProtocolError> {
     let operation = validate_request_head(headers, config)?;
     let body = str::from_utf8(body).map_err(|error| {
@@ -259,10 +505,10 @@ fn decode_http_request(
 
 fn validate_request_head(
     headers: &HeaderMap,
-    config: HttpConfig,
+    config: &HttpConfig,
 ) -> Result<OperationName, ProtocolError> {
     validate_content_type(headers)?;
-    validate_sigv4_shape(headers, config)?;
+    validate_sigv4_shape(headers, config.compat)?;
     operation_from_headers(headers)
 }
 
@@ -294,8 +540,8 @@ fn validate_content_type(headers: &HeaderMap) -> Result<(), ProtocolError> {
     ))
 }
 
-fn validate_sigv4_shape(headers: &HeaderMap, config: HttpConfig) -> Result<(), ProtocolError> {
-    if config.compat == CompatMode::FastTests {
+fn validate_sigv4_shape(headers: &HeaderMap, compat: CompatMode) -> Result<(), ProtocolError> {
+    if compat == CompatMode::FastTests {
         return Ok(());
     }
 
@@ -360,19 +606,173 @@ fn header_to_str<'a>(
     })
 }
 
-fn json_response(status: StatusCode, value: serde_json::Value) -> HttpResponse {
+fn json_response_with_size(status: StatusCode, value: serde_json::Value) -> (HttpResponse, usize) {
     let mut headers = HeaderMap::new();
     headers.insert(
         CONTENT_TYPE,
         HeaderValue::from_static(DYNAMODB_JSON_CONTENT_TYPE),
     );
-    (status, headers, value.to_string()).into_response()
+    let body = value.to_string();
+    let body_size = body.len();
+    ((status, headers, body).into_response(), body_size)
 }
 
-fn error_response(error: ProtocolError) -> HttpResponse {
+fn error_response_with_size(error: ProtocolError) -> (HttpResponse, usize) {
     let status =
         StatusCode::from_u16(error.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    json_response(status, error.to_json_value())
+    json_response_with_size(status, error.to_json_value())
+}
+
+fn admin_json_response(value: impl serde::Serialize) -> HttpResponse {
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static(JSON_CONTENT_TYPE));
+    match serde_json::to_string(&value) {
+        Ok(body) => (StatusCode::OK, headers, body).into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            headers,
+            serde_json::json!({
+                "error": "serialization_failed",
+                "message": error.to_string()
+            })
+            .to_string(),
+        )
+            .into_response(),
+    }
+}
+
+fn emit_http_started(
+    config: &HttpConfig,
+    request_id: &str,
+    operation: Option<&str>,
+    content_type: Option<&str>,
+    body_size: usize,
+) {
+    let mut event = RustDbEvent::new(EventKind::HttpRequestStarted, EventLevel::Info)
+        .request_id(request_id)
+        .detail("request_body_bytes", body_size);
+    if let Some(operation) = operation {
+        event = event.operation(operation);
+    }
+    if let Some(content_type) = content_type {
+        event = event.detail("content_type", content_type);
+    }
+    config.observability.emit(event);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_http_finished(
+    config: &HttpConfig,
+    request_id: &str,
+    operation: &str,
+    access_mode: Option<AccessMode>,
+    status: EventStatus,
+    http_status: u16,
+    duration_ms: f64,
+    response_size: usize,
+    error_kind: Option<&str>,
+) {
+    let access_mode = access_mode.map(observability_access_mode);
+    let mut event = RustDbEvent::new(EventKind::HttpRequestFinished, EventLevel::Info)
+        .request_id(request_id)
+        .operation(operation)
+        .status(status)
+        .http_status(http_status)
+        .duration_ms(duration_ms)
+        .storage(config.storage.clone())
+        .detail("response_body_bytes", response_size);
+    if let Some(access_mode) = access_mode {
+        event = event.access_mode(access_mode);
+    }
+    if let Some(error_kind) = error_kind {
+        event = event.detail("error_kind", error_kind);
+    }
+    config.observability.emit(event);
+    config.observability.metrics().record_request(
+        operation,
+        access_mode,
+        status,
+        duration_ms,
+        error_kind,
+    );
+}
+
+fn emit_decode_failed(
+    config: &HttpConfig,
+    request_id: &str,
+    operation: Option<&str>,
+    error: &ProtocolError,
+) {
+    let mut event = RustDbEvent::new(EventKind::HttpRequestDecodeFailed, EventLevel::Warn)
+        .request_id(request_id)
+        .status(EventStatus::Error)
+        .http_status(error.status_code())
+        .detail("error_kind", error.kind.aws_name());
+    if let Some(operation) = operation {
+        event = event.operation(operation);
+    }
+    config.observability.emit(event);
+}
+
+fn operation_hint(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(X_AMZ_TARGET)
+        .and_then(|value| value.to_str().ok())
+        .map(Target::parse)
+        .map(|target| operation_label(&target.operation).to_string())
+}
+
+fn operation_label(operation: &OperationName) -> &str {
+    match operation {
+        OperationName::CreateTable => "CreateTable",
+        OperationName::DescribeTable => "DescribeTable",
+        OperationName::ListTables => "ListTables",
+        OperationName::DeleteTable => "DeleteTable",
+        OperationName::PutItem => "PutItem",
+        OperationName::GetItem => "GetItem",
+        OperationName::DeleteItem => "DeleteItem",
+        OperationName::Scan => "Scan",
+        OperationName::Query => "Query",
+        OperationName::UpdateItem => "UpdateItem",
+        OperationName::BatchGetItem => "BatchGetItem",
+        OperationName::BatchWriteItem => "BatchWriteItem",
+        OperationName::TransactGetItems => "TransactGetItems",
+        OperationName::TransactWriteItems => "TransactWriteItems",
+        OperationName::ListStreams => "ListStreams",
+        OperationName::DescribeStream => "DescribeStream",
+        OperationName::GetShardIterator => "GetShardIterator",
+        OperationName::GetRecords => "GetRecords",
+        OperationName::UpdateTimeToLive => "UpdateTimeToLive",
+        OperationName::DescribeTimeToLive => "DescribeTimeToLive",
+        OperationName::SweepTimeToLive => "SweepTimeToLive",
+        OperationName::ResetDatabase => "ResetDatabase",
+        OperationName::SnapshotDatabase => "SnapshotDatabase",
+        OperationName::RestoreSnapshot => "RestoreSnapshot",
+        OperationName::SeedTable => "SeedTable",
+        OperationName::ExecuteStatement => "ExecuteStatement",
+        OperationName::Unknown(value) => value,
+    }
+}
+
+fn optional_header_to_string(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(ToOwned::to_owned)
+}
+
+fn observability_access_mode(access_mode: AccessMode) -> OperationAccessMode {
+    match access_mode {
+        AccessMode::ReadOnly => OperationAccessMode::ReadOnly,
+        AccessMode::WriteExclusive => OperationAccessMode::WriteExclusive,
+    }
+}
+
+fn compat_name(compat: CompatMode) -> &'static str {
+    match compat {
+        CompatMode::AwsSdk => "aws-sdk",
+        CompatMode::FastTests => "fast-tests",
+    }
 }
 
 pub fn local_addr(host: &str, port: u16) -> Result<SocketAddr, std::net::AddrParseError> {
@@ -950,6 +1350,91 @@ mod tests {
         server.abort();
     }
 
+    #[tokio::test]
+    async fn admin_api_is_disabled_by_default() {
+        let (addr, server) = spawn_server(HttpConfig::fast_tests()).await;
+
+        let response = get(&addr, "/_rustdb/admin/health").await;
+        assert_eq!(response.status, 404);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn admin_api_returns_metrics_events_and_redacts_request_values() {
+        let observability = ObservabilityHandle::new(rustdb_observability::ObservabilityConfig {
+            mode: rustdb_observability::ObservabilityMode::Basic,
+            event_buffer: 100,
+            log_file: None,
+            redaction: rustdb_observability::RedactionMode::Safe,
+        })
+        .unwrap();
+        let config = HttpConfig::fast_tests()
+            .with_observability(observability)
+            .with_admin_api(true)
+            .with_runtime_metadata("test-version", "memory", None);
+        let (addr, server) = spawn_server(config).await;
+
+        let response = get(&addr, "/_rustdb/admin/health").await;
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            response.headers.get("content-type").map(String::as_str),
+            Some(JSON_CONTENT_TYPE)
+        );
+        assert_eq!(response.json()["version"], "test-version");
+        assert_eq!(response.json()["storage"], "memory");
+        assert_eq!(response.json()["admin_api"], true);
+
+        let response = post(
+            &addr,
+            "CreateTable",
+            &json!({
+                "TableName": "Users",
+                "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+                "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}]
+            })
+            .to_string(),
+            DYNAMODB_JSON_CONTENT_TYPE,
+            true,
+        )
+        .await;
+        assert_eq!(response.status, 200);
+
+        let response = post(
+            &addr,
+            "PutItem",
+            &json!({
+                "TableName": "Users",
+                "Item": {
+                    "pk": {"S": "user#private"},
+                    "name": {"S": "AdaSecretValue"}
+                }
+            })
+            .to_string(),
+            DYNAMODB_JSON_CONTENT_TYPE,
+            true,
+        )
+        .await;
+        assert_eq!(response.status, 200);
+
+        let metrics = get(&addr, "/_rustdb/admin/metrics").await;
+        assert_eq!(metrics.status, 200);
+        assert_eq!(metrics.json()["total_requests"], 2);
+        assert_eq!(metrics.json()["requests_by_operation"]["PutItem"], 1);
+
+        let events = get(&addr, "/_rustdb/admin/events?limit=100").await;
+        assert_eq!(events.status, 200);
+        let event_text = events.body;
+        assert!(event_text.contains("http_request_started"));
+        assert!(event_text.contains("http_request_finished"));
+        assert!(event_text.contains("PutItem"));
+        assert!(!event_text.contains(AUTHORIZATION_VALUE));
+        assert!(!event_text.contains("AdaSecretValue"));
+        assert!(!event_text.contains("user#private"));
+
+        server.abort();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn read_only_requests_share_the_http_read_lock() {
         let storage = ConcurrentReadStorage::new();
@@ -1073,6 +1558,14 @@ mod tests {
             body,
             content_type,
             include_auth,
+        )
+        .await
+    }
+
+    async fn get(addr: &SocketAddr, path: &str) -> RawResponse {
+        raw_request(
+            addr,
+            &format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
         )
         .await
     }

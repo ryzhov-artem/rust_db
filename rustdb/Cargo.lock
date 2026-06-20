@@ -498,9 +498,11 @@ version = "0.2.0"
 dependencies = [
  "axum",
  "rustdb-engine",
+ "rustdb-observability",
  "rustdb-protocol",
  "rustdb-storage",
  "rustdb-storage-memory",
+ "serde",
  "serde_json",
  "tokio",
  "tower-http",
