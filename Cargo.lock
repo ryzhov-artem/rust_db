@@ -488,6 +488,7 @@ dependencies = [
 name = "rustdb-engine"
 version = "0.2.0"
 dependencies = [
+ "rustdb-observability",
  "rustdb-protocol",
  "rustdb-storage",
 ]
@@ -534,6 +535,7 @@ dependencies = [
  "rustdb-engine",
  "rustdb-http",
  "rustdb-observability",
+ "rustdb-storage",
  "rustdb-storage-memory",
  "rustdb-storage-sqlite",
  "tokio",
@@ -545,6 +547,7 @@ dependencies = [
 name = "rustdb-storage"
 version = "0.2.0"
 dependencies = [
+ "rustdb-observability",
  "rustdb-protocol",
 ]
 

@@ -19,6 +19,7 @@ path = "rustdb/crates/server/src/main.rs"
 rustdb-engine = { path = "rustdb/crates/engine" }
 rustdb-http = { path = "rustdb/crates/http" }
 rustdb-observability = { path = "rustdb/crates/observability" }
+rustdb-storage = { path = "rustdb/crates/storage" }
 rustdb-storage-memory = { path = "rustdb/crates/storage-memory" }
 rustdb-storage-sqlite = { path = "rustdb/crates/storage-sqlite" }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }

@@ -8,6 +8,7 @@ use rustdb_observability::{
     EventKind, EventLevel, ObservabilityConfig, ObservabilityHandle, ObservabilityMode,
     RedactionMode, RustDbEvent,
 };
+use rustdb_storage::ObservedStorage;
 use rustdb_storage_memory::MemoryStorage;
 use rustdb_storage_sqlite::SqliteStorage;
 use tokio::net::TcpListener;
@@ -78,7 +79,8 @@ async fn serve_command(cli: Cli) -> Result<(), Box<dyn Error>> {
             "{}",
             startup_banner(actual_addr, "sqlite", cli.compat, Some(db_path))
         );
-        let engine = Engine::new(SqliteStorage::open(db_path)?);
+        let storage = ObservedStorage::new(SqliteStorage::open(db_path)?, "sqlite", observability);
+        let engine = Engine::new(storage);
         tracing::info!(
             %actual_addr,
             compat = ?cli.compat,
@@ -100,7 +102,8 @@ async fn serve_command(cli: Cli) -> Result<(), Box<dyn Error>> {
             "{}",
             startup_banner(actual_addr, "memory", cli.compat, None)
         );
-        let engine = Engine::new(MemoryStorage::new());
+        let storage = ObservedStorage::new(MemoryStorage::new(), "memory", observability);
+        let engine = Engine::new(storage);
         tracing::info!(
             %actual_addr,
             compat = ?cli.compat,

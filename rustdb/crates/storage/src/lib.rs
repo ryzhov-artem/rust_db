@@ -7,6 +7,10 @@ use rustdb_protocol::{
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
+mod observed;
+
+pub use observed::ObservedStorage;
+
 pub type StorageResult<T> = Result<OperationResult<T>, ProtocolError>;
 
 #[derive(Debug, Clone, PartialEq)]

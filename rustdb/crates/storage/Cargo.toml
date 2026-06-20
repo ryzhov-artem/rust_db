@@ -7,6 +7,10 @@ rust-version.workspace = true
 
 [dependencies]
 rustdb-protocol = { path = "../protocol" }
+rustdb-observability = { path = "../observability" }
+
+[dev-dependencies]
+serde_json = "1"
 
 [features]
 test-support = []

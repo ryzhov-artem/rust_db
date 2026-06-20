@@ -1,3 +1,9 @@
+use std::time::Instant;
+
+use rustdb_observability::{
+    EventKind, EventLevel, EventStatus, ObservabilityHandle, OperationAccessMode, RustDbEvent,
+    elapsed_ms,
+};
 use rustdb_protocol::{
     AttributeMap, ErrorKind, Key, ProtocolError, Request, Response, ReturnConsumedCapacity,
     ReturnValues, TableDefinition, UpdateItemRequest,
@@ -100,6 +106,64 @@ where
             AccessMode::ReadOnly => self.execute_read(request),
             AccessMode::WriteExclusive => self.execute_write(request),
         }
+    }
+
+    pub fn execute_read_observed(
+        &self,
+        request: Request,
+        observability: &ObservabilityHandle,
+        request_id: &str,
+    ) -> Response {
+        let operation = request_operation(&request);
+        let table = request_table(&request).map(ToOwned::to_owned);
+        let started = Instant::now();
+        emit_engine_started(
+            observability,
+            request_id,
+            operation,
+            table.as_deref(),
+            OperationAccessMode::ReadOnly,
+        );
+        let response = self.execute_read(request);
+        emit_engine_finished(
+            observability,
+            request_id,
+            operation,
+            table.as_deref(),
+            OperationAccessMode::ReadOnly,
+            started,
+            &response,
+        );
+        response
+    }
+
+    pub fn execute_write_observed(
+        &mut self,
+        request: Request,
+        observability: &ObservabilityHandle,
+        request_id: &str,
+    ) -> Response {
+        let operation = request_operation(&request);
+        let table = request_table(&request).map(ToOwned::to_owned);
+        let started = Instant::now();
+        emit_engine_started(
+            observability,
+            request_id,
+            operation,
+            table.as_deref(),
+            OperationAccessMode::WriteExclusive,
+        );
+        let response = self.execute_write(request);
+        emit_engine_finished(
+            observability,
+            request_id,
+            operation,
+            table.as_deref(),
+            OperationAccessMode::WriteExclusive,
+            started,
+            &response,
+        );
+        response
     }
 
     pub fn execute_read(&self, request: Request) -> Response {
@@ -388,10 +452,196 @@ fn validate_put_delete_return_values(return_values: &ReturnValues) -> Result<(),
     }
 }
 
+fn emit_engine_started(
+    observability: &ObservabilityHandle,
+    request_id: &str,
+    operation: &'static str,
+    table: Option<&str>,
+    access_mode: OperationAccessMode,
+) {
+    let mut event = RustDbEvent::new(EventKind::EngineOperationStarted, EventLevel::Debug)
+        .request_id(request_id)
+        .operation(operation)
+        .access_mode(access_mode);
+    if let Some(table) = table {
+        event = event.table(table);
+    }
+    observability.emit(event);
+}
+
+fn emit_engine_finished(
+    observability: &ObservabilityHandle,
+    request_id: &str,
+    operation: &'static str,
+    table: Option<&str>,
+    access_mode: OperationAccessMode,
+    started: Instant,
+    response: &Response,
+) {
+    let duration = elapsed_ms(started);
+    let mut event = RustDbEvent::new(
+        if matches!(response, Response::Error(_)) {
+            EventKind::EngineOperationFailed
+        } else {
+            EventKind::EngineOperationFinished
+        },
+        if matches!(response, Response::Error(_)) {
+            EventLevel::Warn
+        } else {
+            EventLevel::Debug
+        },
+    )
+    .request_id(request_id)
+    .operation(operation)
+    .access_mode(access_mode)
+    .duration_ms(duration)
+    .status(if matches!(response, Response::Error(_)) {
+        EventStatus::Error
+    } else {
+        EventStatus::Ok
+    });
+
+    if let Some(table) = table {
+        event = event.table(table);
+    }
+    if let Some(count) = response_count(response) {
+        event = event.detail("result_count", count);
+        observability
+            .metrics()
+            .record_returned_items(operation, count);
+    }
+    if let Some(units) = response_consumed_capacity_units(response) {
+        event = event.detail("consumed_capacity_units", units);
+    }
+    if let Response::Error(error) = response {
+        event = event.detail("error_kind", error.kind.aws_name());
+    }
+
+    observability.emit(event);
+}
+
+fn request_operation(request: &Request) -> &'static str {
+    match request {
+        Request::CreateTable(_) => "CreateTable",
+        Request::DescribeTable { .. } => "DescribeTable",
+        Request::ListTables => "ListTables",
+        Request::DeleteTable { .. } => "DeleteTable",
+        Request::PutItem { .. } => "PutItem",
+        Request::GetItem { .. } => "GetItem",
+        Request::DeleteItem { .. } => "DeleteItem",
+        Request::Scan { .. } => "Scan",
+        Request::Query(_) => "Query",
+        Request::UpdateItem(_) => "UpdateItem",
+        Request::BatchGetItem(_) => "BatchGetItem",
+        Request::BatchWriteItem(_) => "BatchWriteItem",
+        Request::TransactGetItems(_) => "TransactGetItems",
+        Request::TransactWriteItems(_) => "TransactWriteItems",
+        Request::ListStreams { .. } => "ListStreams",
+        Request::DescribeStream { .. } => "DescribeStream",
+        Request::GetShardIterator(_) => "GetShardIterator",
+        Request::GetRecords { .. } => "GetRecords",
+        Request::UpdateTimeToLive(_) => "UpdateTimeToLive",
+        Request::DescribeTimeToLive { .. } => "DescribeTimeToLive",
+        Request::SweepTimeToLive { .. } => "SweepTimeToLive",
+        Request::ResetDatabase => "ResetDatabase",
+        Request::SnapshotDatabase { .. } => "SnapshotDatabase",
+        Request::RestoreSnapshot { .. } => "RestoreSnapshot",
+        Request::SeedTable { .. } => "SeedTable",
+    }
+}
+
+fn request_table(request: &Request) -> Option<&str> {
+    match request {
+        Request::CreateTable(definition) => Some(&definition.name),
+        Request::DescribeTable { table_name }
+        | Request::DeleteTable { table_name }
+        | Request::PutItem { table_name, .. }
+        | Request::GetItem { table_name, .. }
+        | Request::DeleteItem { table_name, .. }
+        | Request::Scan { table_name, .. }
+        | Request::DescribeTimeToLive { table_name }
+        | Request::SeedTable { table_name, .. } => Some(table_name),
+        Request::Query(request) => Some(&request.table_name),
+        Request::UpdateItem(request) => Some(&request.table_name),
+        Request::UpdateTimeToLive(request) => Some(&request.table_name),
+        Request::ListStreams { table_name } => table_name.as_deref(),
+        _ => None,
+    }
+}
+
+fn response_count(response: &Response) -> Option<usize> {
+    match response {
+        Response::TableNames(tables) => Some(tables.len()),
+        Response::Item(item) => Some(usize::from(item.is_some())),
+        Response::ItemWithCapacity { item, .. } => Some(usize::from(item.is_some())),
+        Response::Attributes(attributes) => Some(usize::from(attributes.is_some())),
+        Response::AttributesWithCapacity { attributes, .. } => {
+            Some(usize::from(attributes.is_some()))
+        }
+        Response::Items(items) => Some(items.len()),
+        Response::Read(result) => Some(result.count),
+        Response::BatchGet(result) => Some(result.responses.values().map(Vec::len).sum()),
+        Response::TransactGet(result) => Some(result.responses.len()),
+        Response::StreamList(streams) => Some(streams.len()),
+        Response::StreamRecords(result) => Some(result.records.len()),
+        Response::Utility(result) => result.affected_count,
+        _ => None,
+    }
+}
+
+fn response_consumed_capacity_units(response: &Response) -> Option<f64> {
+    match response {
+        Response::ItemWithCapacity {
+            consumed_capacity, ..
+        }
+        | Response::AttributesWithCapacity {
+            consumed_capacity, ..
+        }
+        | Response::EmptyWithCapacity {
+            consumed_capacity, ..
+        } => consumed_capacity
+            .as_ref()
+            .map(|capacity| capacity.capacity_units),
+        Response::Read(result) => result
+            .consumed_capacity
+            .as_ref()
+            .map(|capacity| capacity.capacity_units),
+        Response::BatchGet(result) => Some(
+            result
+                .consumed_capacity
+                .iter()
+                .map(|capacity| capacity.capacity_units)
+                .sum(),
+        ),
+        Response::BatchWrite(result) => Some(
+            result
+                .consumed_capacity
+                .iter()
+                .map(|capacity| capacity.capacity_units)
+                .sum(),
+        ),
+        Response::TransactGet(result) => Some(
+            result
+                .consumed_capacity
+                .iter()
+                .map(|capacity| capacity.capacity_units)
+                .sum(),
+        ),
+        Response::TransactWriteWithCapacity { consumed_capacity } => Some(
+            consumed_capacity
+                .iter()
+                .map(|capacity| capacity.capacity_units)
+                .sum(),
+        ),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
+    use rustdb_observability::{ObservabilityConfig, ObservabilityHandle};
     use rustdb_protocol::{
         AttributeMap, AttributeValue, BatchGetRequest, BatchGetTableRequest, BatchWriteItem,
         BatchWriteRequest, ErrorKind, ExpressionContext, GetShardIteratorRequest, IndexKind,
@@ -1983,6 +2233,47 @@ mod tests {
             engine.execute(Request::ListStreams { table_name: None }),
             Response::StreamList(vec![])
         );
+    }
+
+    #[test]
+    fn observed_engine_execution_records_safe_operation_events() {
+        let observability = ObservabilityHandle::new(ObservabilityConfig {
+            event_buffer: 32,
+            ..ObservabilityConfig::default()
+        })
+        .unwrap();
+        let mut engine = test_engine();
+        assert!(matches!(
+            engine.execute_write_observed(
+                Request::CreateTable(user_table_without_sort()),
+                &observability,
+                "req_test"
+            ),
+            Response::TableDescription(_)
+        ));
+        assert!(matches!(
+            engine.execute_write_observed(
+                put_request(
+                    "Users",
+                    item([
+                        ("pk", AttributeValue::S("user#private".to_string())),
+                        ("name", AttributeValue::S("AdaSecretValue".to_string())),
+                    ]),
+                ),
+                &observability,
+                "req_test"
+            ),
+            Response::Empty
+        ));
+
+        let events = serde_json::to_string(&observability.events_snapshot(32)).unwrap();
+        assert!(events.contains("engine_operation_started"));
+        assert!(events.contains("engine_operation_finished"));
+        assert!(events.contains("CreateTable"));
+        assert!(events.contains("PutItem"));
+        assert!(events.contains("Users"));
+        assert!(!events.contains("user#private"));
+        assert!(!events.contains("AdaSecretValue"));
     }
 
     fn test_engine() -> Engine<MemoryStorage> {

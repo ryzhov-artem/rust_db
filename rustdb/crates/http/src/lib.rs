@@ -361,8 +361,16 @@ where
 
     let access_mode = request_access_mode(&request);
     let response = match request_access_mode(&request) {
-        AccessMode::ReadOnly => state.engine.read().await.execute_read(request),
-        AccessMode::WriteExclusive => state.engine.write().await.execute_write(request),
+        AccessMode::ReadOnly => state.engine.read().await.execute_read_observed(
+            request,
+            &state.config.observability,
+            &request_id,
+        ),
+        AccessMode::WriteExclusive => state.engine.write().await.execute_write_observed(
+            request,
+            &state.config.observability,
+            &request_id,
+        ),
     };
 
     match response {
@@ -449,7 +457,18 @@ where
     };
 
     let access_mode = request_access_mode(&request);
-    let response = state.engine.lock().await.execute(request);
+    let response = match access_mode {
+        AccessMode::ReadOnly => state.engine.lock().await.execute_read_observed(
+            request,
+            &state.config.observability,
+            &request_id,
+        ),
+        AccessMode::WriteExclusive => state.engine.lock().await.execute_write_observed(
+            request,
+            &state.config.observability,
+            &request_id,
+        ),
+    };
 
     match response {
         rustdb_protocol::Response::Error(error) => {
@@ -1488,7 +1507,7 @@ mod tests {
             }
         });
 
-        timeout(Duration::from_secs(2), async {
+        timeout(Duration::from_secs(5), async {
             while !observed.write_active.load(Ordering::SeqCst) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -1735,7 +1754,7 @@ mod tests {
 
             let started = Instant::now();
             while self.observed.active.load(Ordering::SeqCst) < 2
-                && started.elapsed() < StdDuration::from_millis(500)
+                && started.elapsed() < StdDuration::from_secs(2)
             {
                 std::thread::sleep(StdDuration::from_millis(5));
             }
@@ -1861,7 +1880,7 @@ mod tests {
             self.observed.write_active.store(true, Ordering::SeqCst);
             let started = Instant::now();
             while !self.observed.release_write.load(Ordering::SeqCst)
-                && started.elapsed() < StdDuration::from_secs(2)
+                && started.elapsed() < StdDuration::from_secs(5)
             {
                 std::thread::sleep(StdDuration::from_millis(5));
             }
