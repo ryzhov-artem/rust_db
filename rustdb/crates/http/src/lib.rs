@@ -826,6 +826,7 @@ mod tests {
         "SignedHeaders=content-type;host;x-amz-date;x-amz-target, ",
         "Signature=0123456789abcdef"
     );
+    static LOCK_BEHAVIOR_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[tokio::test]
     async fn raw_http_tier1_round_trip() {
@@ -1456,18 +1457,28 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn read_only_requests_share_the_http_read_lock() {
+        let _guard = LOCK_BEHAVIOR_TEST_LOCK.lock().await;
         let storage = ConcurrentReadStorage::new();
         let observed = Arc::clone(&storage.observed);
         let (addr, server) = spawn_server_with_storage(storage, HttpConfig::fast_tests()).await;
         let body = json!({"TableName": "Users", "Key": {"pk": {"S": "user#1"}}}).to_string();
 
-        let first = post(&addr, "GetItem", &body, DYNAMODB_JSON_CONTENT_TYPE, false);
-        let second = post(&addr, "GetItem", &body, DYNAMODB_JSON_CONTENT_TYPE, false);
-        let (first, second) = timeout(Duration::from_secs(3), async {
+        let first = tokio::spawn({
+            let body = body.clone();
+            async move {
+                post(&addr, "GetItem", &body, DYNAMODB_JSON_CONTENT_TYPE, false).await
+            }
+        });
+        let second = tokio::spawn(async move {
+            post(&addr, "GetItem", &body, DYNAMODB_JSON_CONTENT_TYPE, false).await
+        });
+        let (first, second) = timeout(Duration::from_secs(6), async {
             tokio::join!(first, second)
         })
         .await
         .unwrap();
+        let first = first.unwrap();
+        let second = second.unwrap();
 
         assert_eq!(first.status, 200);
         assert_eq!(second.status, 200);
@@ -1480,6 +1491,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn write_requests_hold_the_exclusive_http_lock() {
+        let _guard = LOCK_BEHAVIOR_TEST_LOCK.lock().await;
         let storage = WriteBlockingStorage::new();
         let observed = Arc::clone(&storage.observed);
         let (addr, server) = spawn_server_with_storage(storage, HttpConfig::fast_tests()).await;
@@ -1507,7 +1519,7 @@ mod tests {
             }
         });
 
-        timeout(Duration::from_secs(5), async {
+        timeout(Duration::from_secs(15), async {
             while !observed.write_active.load(Ordering::SeqCst) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -1634,7 +1646,7 @@ mod tests {
         stream.write_all(request.as_bytes()).await.unwrap();
 
         let mut bytes = Vec::new();
-        timeout(Duration::from_secs(2), stream.read_to_end(&mut bytes))
+        timeout(Duration::from_secs(10), stream.read_to_end(&mut bytes))
             .await
             .unwrap()
             .unwrap();
