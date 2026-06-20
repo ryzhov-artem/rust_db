@@ -4,9 +4,14 @@ use std::process::ExitCode;
 
 use rustdb_engine::Engine;
 use rustdb_http::{CompatMode, HttpConfig, local_addr, serve, serve_serial};
+use rustdb_observability::{
+    EventKind, EventLevel, ObservabilityConfig, ObservabilityHandle, ObservabilityMode,
+    RedactionMode, RustDbEvent,
+};
 use rustdb_storage_memory::MemoryStorage;
 use rustdb_storage_sqlite::SqliteStorage;
 use tokio::net::TcpListener;
+use tracing_subscriber::EnvFilter;
 
 const REPOSITORY_URL: &str = "https://github.com/ryzhov-artem/rust_db";
 const WEBSITE_URL: &str = "https://www.ryzhov.website/";
@@ -27,8 +32,6 @@ const BANNER_ART: &str = r#"
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    tracing_subscriber::fmt::init();
-
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -40,7 +43,10 @@ async fn main() -> ExitCode {
 
 async fn run() -> Result<(), Box<dyn Error>> {
     match Command::parse(env::args().skip(1))? {
-        Command::Serve(cli) => serve_command(cli).await,
+        Command::Serve(cli) => {
+            init_tracing(&cli)?;
+            serve_command(cli).await
+        }
         Command::Help => {
             println!("{}", help_text());
             Ok(())
@@ -57,8 +63,17 @@ async fn serve_command(cli: Cli) -> Result<(), Box<dyn Error>> {
     let listener = TcpListener::bind(addr).await?;
     let actual_addr = listener.local_addr()?;
     let config = HttpConfig { compat: cli.compat };
+    let observability = ObservabilityHandle::new(cli.observability_config())?;
 
     if let Some(db_path) = cli.db_path.as_deref() {
+        emit_server_started(
+            &observability,
+            actual_addr,
+            "sqlite",
+            cli.compat,
+            cli.admin_api,
+            Some(db_path),
+        );
         println!(
             "{}",
             startup_banner(actual_addr, "sqlite", cli.compat, Some(db_path))
@@ -72,6 +87,14 @@ async fn serve_command(cli: Cli) -> Result<(), Box<dyn Error>> {
         );
         serve_serial(listener, engine, config).await?;
     } else {
+        emit_server_started(
+            &observability,
+            actual_addr,
+            "memory",
+            cli.compat,
+            cli.admin_api,
+            None,
+        );
         println!(
             "{}",
             startup_banner(actual_addr, "memory", cli.compat, None)
@@ -94,6 +117,60 @@ struct Cli {
     port: u16,
     compat: CompatMode,
     db_path: Option<String>,
+    log_level: LogLevel,
+    log_format: LogFormat,
+    log_file: Option<String>,
+    observability: ObservabilityMode,
+    event_buffer: usize,
+    admin_api: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogLevel {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+impl LogLevel {
+    fn from_name(value: &str) -> Option<Self> {
+        match value {
+            "trace" => Some(Self::Trace),
+            "debug" => Some(Self::Debug),
+            "info" => Some(Self::Info),
+            "warn" => Some(Self::Warn),
+            "error" => Some(Self::Error),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Trace => "trace",
+            Self::Debug => "debug",
+            Self::Info => "info",
+            Self::Warn => "warn",
+            Self::Error => "error",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogFormat {
+    Text,
+    Json,
+}
+
+impl LogFormat {
+    fn from_name(value: &str) -> Option<Self> {
+        match value {
+            "text" => Some(Self::Text),
+            "json" => Some(Self::Json),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,6 +235,47 @@ impl Cli {
                             format!("--db-path requires a value\n{}", help_text())
                         })?);
                 }
+                "--log-level" => {
+                    let value = args
+                        .next()
+                        .ok_or_else(|| format!("--log-level requires a value\n{}", help_text()))?;
+                    cli.log_level = LogLevel::from_name(&value).ok_or_else(|| {
+                        format!("Invalid --log-level value {value:?}\n{}", help_text())
+                    })?;
+                }
+                "--log-format" => {
+                    let value = args
+                        .next()
+                        .ok_or_else(|| format!("--log-format requires a value\n{}", help_text()))?;
+                    cli.log_format = LogFormat::from_name(&value).ok_or_else(|| {
+                        format!("Invalid --log-format value {value:?}\n{}", help_text())
+                    })?;
+                }
+                "--log-file" => {
+                    cli.log_file =
+                        Some(args.next().ok_or_else(|| {
+                            format!("--log-file requires a value\n{}", help_text())
+                        })?);
+                }
+                "--observability" => {
+                    let value = args.next().ok_or_else(|| {
+                        format!("--observability requires a value\n{}", help_text())
+                    })?;
+                    cli.observability = parse_observability_mode(&value).ok_or_else(|| {
+                        format!("Invalid --observability value {value:?}\n{}", help_text())
+                    })?;
+                }
+                "--event-buffer" => {
+                    let value = args.next().ok_or_else(|| {
+                        format!("--event-buffer requires a value\n{}", help_text())
+                    })?;
+                    cli.event_buffer = value.parse().map_err(|error| {
+                        format!("Invalid --event-buffer value {value:?}: {error}")
+                    })?;
+                }
+                "--admin-api" => {
+                    cli.admin_api = true;
+                }
                 "--help" | "-h" => return Ok(Command::Help),
                 "--version" | "-V" => return Ok(Command::Version),
                 other => return Err(format!("Unknown argument: {other}\n{}", help_text())),
@@ -175,8 +293,71 @@ impl Default for Cli {
             port: 8002,
             compat: CompatMode::AwsSdk,
             db_path: None,
+            log_level: LogLevel::Info,
+            log_format: LogFormat::Text,
+            log_file: None,
+            observability: ObservabilityMode::Basic,
+            event_buffer: 10_000,
+            admin_api: false,
         }
     }
+}
+
+impl Cli {
+    fn observability_config(&self) -> ObservabilityConfig {
+        ObservabilityConfig {
+            mode: self.observability,
+            event_buffer: self.event_buffer,
+            log_file: self.log_file.as_ref().map(Into::into),
+            redaction: RedactionMode::Safe,
+        }
+    }
+}
+
+fn init_tracing(cli: &Cli) -> Result<(), Box<dyn Error>> {
+    let filter = EnvFilter::try_new(cli.log_level.as_str())?;
+    match cli.log_format {
+        LogFormat::Text => {
+            let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+        }
+        LogFormat::Json => {
+            let _ = tracing_subscriber::fmt()
+                .json()
+                .with_env_filter(filter)
+                .try_init();
+        }
+    }
+    Ok(())
+}
+
+fn parse_observability_mode(value: &str) -> Option<ObservabilityMode> {
+    match value {
+        "off" => Some(ObservabilityMode::Off),
+        "basic" => Some(ObservabilityMode::Basic),
+        "full" => Some(ObservabilityMode::Full),
+        _ => None,
+    }
+}
+
+fn emit_server_started(
+    observability: &ObservabilityHandle,
+    actual_addr: std::net::SocketAddr,
+    storage: &str,
+    compat: CompatMode,
+    admin_api: bool,
+    db_path: Option<&str>,
+) {
+    let mut event = RustDbEvent::new(EventKind::ServerStarted, EventLevel::Info)
+        .operation("ServerStarted")
+        .storage(storage)
+        .detail("version", env!("CARGO_PKG_VERSION"))
+        .detail("address", format!("http://{actual_addr}"))
+        .detail("compat", compat_name(compat))
+        .detail("admin_api", admin_api);
+    if let Some(db_path) = db_path {
+        event = event.detail("db_path", db_path);
+    }
+    observability.emit(event);
 }
 
 fn version_text() -> String {
@@ -197,6 +378,8 @@ Website:    {WEBSITE_URL}
 
 Usage:
   rustdb-server [serve] [--host 127.0.0.1] [--port 8002] [--compat aws-sdk|fast-tests] [--db-path data.sqlite]
+                  [--log-level info] [--log-format text] [--log-file events.jsonl]
+                  [--observability basic] [--event-buffer 10000] [--admin-api]
   rustdb-server --help
   rustdb-server --version
 
@@ -210,6 +393,12 @@ Options:
   --port      Bind port, default 8002
   --compat    Compatibility mode: aws-sdk or fast-tests
   --db-path   Use persistent SQLite storage instead of memory
+  --log-level      trace, debug, info, warn, or error; default info
+  --log-format     text or json; default text
+  --log-file       Write structured RustDB events as JSONL
+  --observability  off, basic, or full; default basic
+  --event-buffer   Recent structured event buffer size; default 10000
+  --admin-api      Enable /_rustdb/admin JSON endpoints
 ",
         env!("CARGO_PKG_VERSION")
     )
@@ -274,6 +463,12 @@ mod tests {
                 port: 8002,
                 compat: CompatMode::FastTests,
                 db_path: Some("data.sqlite".to_string()),
+                log_level: LogLevel::Info,
+                log_format: LogFormat::Text,
+                log_file: None,
+                observability: ObservabilityMode::Basic,
+                event_buffer: 10_000,
+                admin_api: false,
             })
         );
     }
@@ -287,6 +482,12 @@ mod tests {
                 port: 8002,
                 compat: CompatMode::AwsSdk,
                 db_path: None,
+                log_level: LogLevel::Info,
+                log_format: LogFormat::Text,
+                log_file: None,
+                observability: ObservabilityMode::Basic,
+                event_buffer: 10_000,
+                admin_api: false,
             })
         );
     }
@@ -315,6 +516,8 @@ mod tests {
         assert!(help.contains(REPOSITORY_URL));
         assert!(help.contains(WEBSITE_URL));
         assert!(help.contains("rustdb-server --version"));
+        assert!(help.contains("--admin-api"));
+        assert!(help.contains("--observability"));
 
         let version = version_text();
         assert!(version.contains(env!("CARGO_PKG_VERSION")));
@@ -345,5 +548,34 @@ mod tests {
         assert!(banner.contains("Storage:    sqlite"));
         assert!(banner.contains("Database:   data.sqlite"));
         assert!(banner.contains("Compat:     aws-sdk"));
+    }
+
+    #[test]
+    fn parses_observability_cli_options() {
+        let command = Command::parse([
+            "serve".to_string(),
+            "--log-level".to_string(),
+            "debug".to_string(),
+            "--log-format".to_string(),
+            "json".to_string(),
+            "--log-file".to_string(),
+            "events.jsonl".to_string(),
+            "--observability".to_string(),
+            "full".to_string(),
+            "--event-buffer".to_string(),
+            "256".to_string(),
+            "--admin-api".to_string(),
+        ])
+        .unwrap();
+
+        let Command::Serve(cli) = command else {
+            panic!("expected serve command");
+        };
+        assert_eq!(cli.log_level, LogLevel::Debug);
+        assert_eq!(cli.log_format, LogFormat::Json);
+        assert_eq!(cli.log_file.as_deref(), Some("events.jsonl"));
+        assert_eq!(cli.observability, ObservabilityMode::Full);
+        assert_eq!(cli.event_buffer, 256);
+        assert!(cli.admin_api);
     }
 }
