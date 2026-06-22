@@ -46,8 +46,6 @@ to be investigated.
 - Local single-shard stream utilities backed by in-process state:
   `ListStreams`, `DescribeStream`, `GetShardIterator`, and `GetRecords`.
 - Consumed-capacity response fields based on local item-size estimates.
-- Optional structured observability and admin JSON endpoints under
-  `/_rustdb/admin/*` when `--admin-api` is enabled.
 
 ## Quick start
 
@@ -150,13 +148,12 @@ test tooling lives at the repository root:
 - `crates/protocol` - attribute values, operation DTOs, request/response types,
   and AWS-style JSON encoding.
 - `crates/storage` - storage trait, operation results, capacity helpers, and
-  observed storage wrapper.
+  shared storage types.
 - `crates/storage-memory` - deterministic in-memory backend.
 - `crates/storage-sqlite` - persistent SQLite backend.
 - `crates/engine` - implemented table, item, query, scan, expression, batch,
   transaction, stream, TTL, and utility semantics.
-- `crates/http` - Axum HTTP adapter, compatibility modes, admin endpoints, and
-  request instrumentation.
+- `crates/http` - Axum HTTP adapter and compatibility modes.
 - `crates/server` - `rustdb-server` CLI and runtime startup.
 - `node_projects/aws-sdk-smoke` - CommonJS AWS SDK v3 smoke, conformance, and
   benchmark scripts.
