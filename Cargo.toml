@@ -6,7 +6,7 @@
 
 [package]
 name = "rustdb-server"
-version = "0.2.0"
+version = "2.0.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.85"
