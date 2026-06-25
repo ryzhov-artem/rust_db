@@ -16,6 +16,7 @@ name = "rustdb-server"
 path = "rustdb/crates/server/src/main.rs"
 
 [dependencies]
+rustdb-crypto = { path = "rustdb/crates/crypto" }
 rustdb-engine = { path = "rustdb/crates/engine" }
 rustdb-http = { path = "rustdb/crates/http" }
 rustdb-storage-memory = { path = "rustdb/crates/storage-memory" }

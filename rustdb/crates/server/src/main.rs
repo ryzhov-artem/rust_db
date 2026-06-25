@@ -1,7 +1,9 @@
 use std::env;
 use std::error::Error;
+use std::fs;
 use std::process::ExitCode;
 
+use rustdb_crypto::{LocalEncryptionKey, PayloadCrypto};
 use rustdb_engine::Engine;
 use rustdb_http::{CompatMode, HttpConfig, local_addr, serve, serve_serial};
 use rustdb_storage_memory::MemoryStorage;
@@ -53,28 +55,46 @@ async fn run() -> Result<(), Box<dyn Error>> {
 }
 
 async fn serve_command(cli: Cli) -> Result<(), Box<dyn Error>> {
+    if cli.encryption_key_file.is_some() && cli.db_path.is_none() {
+        return Err("--encryption-key-file requires --db-path".into());
+    }
+
     let addr = local_addr(&cli.host, cli.port)?;
     let listener = TcpListener::bind(addr).await?;
     let actual_addr = listener.local_addr()?;
     let config = HttpConfig { compat: cli.compat };
+    let encryption = load_payload_crypto(cli.encryption_key_file.as_deref())?;
+    let encryption_label = encryption.algorithm_name().unwrap_or("none").to_string();
 
     if let Some(db_path) = cli.db_path.as_deref() {
         println!(
             "{}",
-            startup_banner(actual_addr, "sqlite", cli.compat, Some(db_path))
+            startup_banner(
+                actual_addr,
+                "sqlite",
+                cli.compat,
+                Some(db_path),
+                &encryption_label,
+            )
         );
-        let engine = Engine::new(SqliteStorage::open(db_path)?);
+        let storage = if encryption.is_encrypted() {
+            SqliteStorage::open_encrypted(db_path, encryption)?
+        } else {
+            SqliteStorage::open(db_path)?
+        };
+        let engine = Engine::new(storage);
         tracing::info!(
             %actual_addr,
             compat = ?cli.compat,
             db_path,
+            encryption = %encryption_label,
             "rustdb-server listening with sqlite storage"
         );
         serve_serial(listener, engine, config).await?;
     } else {
         println!(
             "{}",
-            startup_banner(actual_addr, "memory", cli.compat, None)
+            startup_banner(actual_addr, "memory", cli.compat, None, &encryption_label)
         );
         let engine = Engine::new(MemoryStorage::new());
         tracing::info!(
@@ -94,6 +114,7 @@ struct Cli {
     port: u16,
     compat: CompatMode,
     db_path: Option<String>,
+    encryption_key_file: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,6 +179,11 @@ impl Cli {
                             format!("--db-path requires a value\n{}", help_text())
                         })?);
                 }
+                "--encryption-key-file" => {
+                    cli.encryption_key_file = Some(args.next().ok_or_else(|| {
+                        format!("--encryption-key-file requires a value\n{}", help_text())
+                    })?);
+                }
                 "--help" | "-h" => return Ok(Command::Help),
                 "--version" | "-V" => return Ok(Command::Version),
                 other => return Err(format!("Unknown argument: {other}\n{}", help_text())),
@@ -175,6 +201,7 @@ impl Default for Cli {
             port: 8002,
             compat: CompatMode::AwsSdk,
             db_path: None,
+            encryption_key_file: None,
         }
     }
 }
@@ -197,6 +224,7 @@ Website:    {WEBSITE_URL}
 
 Usage:
   rustdb-server [serve] [--host 127.0.0.1] [--port 8002] [--compat aws-sdk|fast-tests] [--db-path data.sqlite]
+                         [--encryption-key-file rustdb.key]
   rustdb-server --help
   rustdb-server --version
 
@@ -210,6 +238,8 @@ Options:
   --port      Bind port, default 8002
   --compat    Compatibility mode: aws-sdk or fast-tests
   --db-path   Use persistent SQLite storage instead of memory
+  --encryption-key-file
+              Use local SQLite payload encryption with a RustDB key file
 ",
         env!("CARGO_PKG_VERSION")
     )
@@ -220,6 +250,7 @@ fn startup_banner(
     storage: &str,
     compat: CompatMode,
     db_path: Option<&str>,
+    encryption: &str,
 ) -> String {
     let db_path = db_path
         .map(|path| format!("\nDatabase:   {path}"))
@@ -234,11 +265,22 @@ Repository: {REPOSITORY_URL}
 Website:    {WEBSITE_URL}
 Listening:  http://{actual_addr}
 Storage:    {storage}{db_path}
+Encryption: {encryption}
 Compat:     {}
 ",
         env!("CARGO_PKG_VERSION"),
         compat_name(compat),
     )
+}
+
+fn load_payload_crypto(path: Option<&str>) -> Result<PayloadCrypto, Box<dyn Error>> {
+    let Some(path) = path else {
+        return Ok(PayloadCrypto::plain());
+    };
+    let key = fs::read_to_string(path)?;
+    Ok(PayloadCrypto::local(LocalEncryptionKey::parse_key_file(
+        &key,
+    )?))
 }
 
 fn compat_name(compat: CompatMode) -> &'static str {
@@ -264,6 +306,8 @@ mod tests {
             "fast-tests".to_string(),
             "--db-path".to_string(),
             "data.sqlite".to_string(),
+            "--encryption-key-file".to_string(),
+            "rustdb.key".to_string(),
         ])
         .unwrap();
 
@@ -274,6 +318,7 @@ mod tests {
                 port: 8002,
                 compat: CompatMode::FastTests,
                 db_path: Some("data.sqlite".to_string()),
+                encryption_key_file: Some("rustdb.key".to_string()),
             })
         );
     }
@@ -287,6 +332,7 @@ mod tests {
                 port: 8002,
                 compat: CompatMode::AwsSdk,
                 db_path: None,
+                encryption_key_file: None,
             })
         );
     }
@@ -315,6 +361,7 @@ mod tests {
         assert!(help.contains(REPOSITORY_URL));
         assert!(help.contains(WEBSITE_URL));
         assert!(help.contains("rustdb-server --version"));
+        assert!(help.contains("--encryption-key-file"));
 
         let version = version_text();
         assert!(version.contains(env!("CARGO_PKG_VERSION")));
@@ -332,6 +379,7 @@ mod tests {
             "sqlite",
             CompatMode::AwsSdk,
             Some("data.sqlite"),
+            "AES-256-GCM",
         );
 
         assert!(banner.contains(BANNER_ART));
@@ -344,6 +392,7 @@ mod tests {
         assert!(banner.contains("Listening:  http://127.0.0.1:8002"));
         assert!(banner.contains("Storage:    sqlite"));
         assert!(banner.contains("Database:   data.sqlite"));
+        assert!(banner.contains("Encryption: AES-256-GCM"));
         assert!(banner.contains("Compat:     aws-sdk"));
     }
 }

@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+rustdb-crypto = { path = "../crypto" }
 rustdb-engine = { path = "../engine" }
 rustdb-http = { path = "../http" }
 rustdb-storage-memory = { path = "../storage-memory" }

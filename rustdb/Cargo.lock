@@ -619,6 +619,7 @@ dependencies = [
 name = "rustdb-server"
 version = "0.2.0"
 dependencies = [
+ "rustdb-crypto",
  "rustdb-engine",
  "rustdb-http",
  "rustdb-storage-memory",
