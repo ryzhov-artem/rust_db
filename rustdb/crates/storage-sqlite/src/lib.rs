@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, params};
+use rustdb_crypto::{EncryptionProvider, PayloadCrypto};
 use rustdb_protocol::{
     AttributeMap, AttributeValue, DynamoNumber, ErrorKind, IndexProjection, Key, KeySchema,
     ProtocolError, SecondaryIndexDefinition, TableDefinition,
@@ -11,14 +12,33 @@ use rustdb_storage::{
 };
 
 const SCHEMA_VERSION: &str = "1";
+const ENCRYPTION_CONFIG_KEY: &str = "payload_encryption";
+const ENCRYPTION_CHECK_CONFIG_KEY: &str = "payload_encryption_check";
+const ENCRYPTION_CHECK_AAD: &[u8] = b"rustdb:v1:sqlite:encryption-check";
+const ENCRYPTION_CHECK_PLAINTEXT: &[u8] = b"rustdb-sqlite-payload-encryption-v1";
 
 pub struct SqliteStorage {
     conn: Connection,
     path: Option<PathBuf>,
+    crypto: PayloadCrypto,
 }
 
 impl SqliteStorage {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, ProtocolError> {
+        Self::open_with_crypto(path, PayloadCrypto::plain())
+    }
+
+    pub fn open_encrypted(
+        path: impl AsRef<Path>,
+        crypto: PayloadCrypto,
+    ) -> Result<Self, ProtocolError> {
+        Self::open_with_crypto(path, crypto)
+    }
+
+    fn open_with_crypto(
+        path: impl AsRef<Path>,
+        crypto: PayloadCrypto,
+    ) -> Result<Self, ProtocolError> {
         let path = path.as_ref();
         if let Some(parent) = path
             .parent()
@@ -27,12 +47,20 @@ impl SqliteStorage {
             std::fs::create_dir_all(parent).map_err(io_error)?;
         }
         let conn = Connection::open(path).map_err(sqlite_error)?;
-        Self::from_connection(conn, Some(path.to_path_buf()))
+        Self::from_connection(conn, Some(path.to_path_buf()), crypto)
     }
 
     pub fn in_memory() -> Result<Self, ProtocolError> {
+        Self::in_memory_with_crypto(PayloadCrypto::plain())
+    }
+
+    pub fn in_memory_encrypted(crypto: PayloadCrypto) -> Result<Self, ProtocolError> {
+        Self::in_memory_with_crypto(crypto)
+    }
+
+    fn in_memory_with_crypto(crypto: PayloadCrypto) -> Result<Self, ProtocolError> {
         let conn = Connection::open_in_memory().map_err(sqlite_error)?;
-        Self::from_connection(conn, None)
+        Self::from_connection(conn, None, crypto)
     }
 
     pub fn reset(&mut self) -> Result<(), ProtocolError> {
@@ -84,13 +112,19 @@ impl SqliteStorage {
         std::fs::copy(snapshot_path, &db_path).map_err(io_error)?;
         let conn = Connection::open(&db_path).map_err(sqlite_error)?;
         initialize_connection(&conn)?;
+        validate_encryption_config(&conn, &self.crypto)?;
         self.conn = conn;
         Ok(())
     }
 
-    fn from_connection(conn: Connection, path: Option<PathBuf>) -> Result<Self, ProtocolError> {
+    fn from_connection(
+        conn: Connection,
+        path: Option<PathBuf>,
+        crypto: PayloadCrypto,
+    ) -> Result<Self, ProtocolError> {
         initialize_connection(&conn)?;
-        Ok(Self { conn, path })
+        validate_encryption_config(&conn, &crypto)?;
+        Ok(Self { conn, path, crypto })
     }
 
     fn table_definitions(&self) -> Result<Vec<TableDefinition>, ProtocolError> {
@@ -130,6 +164,87 @@ fn initialize_connection(conn: &Connection) -> Result<(), ProtocolError> {
     )
     .map_err(sqlite_error)?;
     Ok(())
+}
+
+fn validate_encryption_config(
+    conn: &Connection,
+    crypto: &PayloadCrypto,
+) -> Result<(), ProtocolError> {
+    let configured = config_value(conn, ENCRYPTION_CONFIG_KEY)?;
+    match (configured.as_deref(), crypto.algorithm_name()) {
+        (None, None) => Ok(()),
+        (None, Some(algorithm)) => {
+            if has_user_tables(conn)? {
+                return Err(ProtocolError::new(
+                    ErrorKind::ValidationException,
+                    "Cannot enable SQLite payload encryption for an existing plaintext database",
+                ));
+            }
+            set_config_value(conn, ENCRYPTION_CONFIG_KEY, algorithm)?;
+            let check = crypto
+                .encrypt(ENCRYPTION_CHECK_AAD, ENCRYPTION_CHECK_PLAINTEXT)
+                .map_err(crypto_error)?;
+            let check = String::from_utf8(check).map_err(utf8_error)?;
+            set_config_value(conn, ENCRYPTION_CHECK_CONFIG_KEY, &check)
+        }
+        (Some(_), None) => Err(ProtocolError::new(
+            ErrorKind::ValidationException,
+            "SQLite database requires a RustDB encryption key",
+        )),
+        (Some(configured), Some(algorithm)) if configured == algorithm => {
+            let check = config_value(conn, ENCRYPTION_CHECK_CONFIG_KEY)?.ok_or_else(|| {
+                ProtocolError::new(
+                    ErrorKind::ValidationException,
+                    "SQLite database is missing its encryption verification record",
+                )
+            })?;
+            let plaintext = crypto
+                .decrypt(ENCRYPTION_CHECK_AAD, check.as_bytes())
+                .map_err(crypto_error)?;
+            if plaintext == ENCRYPTION_CHECK_PLAINTEXT {
+                Ok(())
+            } else {
+                Err(ProtocolError::new(
+                    ErrorKind::ValidationException,
+                    "SQLite database encryption verification failed",
+                ))
+            }
+        }
+        (Some(configured), Some(algorithm)) => Err(ProtocolError::new(
+            ErrorKind::ValidationException,
+            format!(
+                "SQLite database uses {configured} payload encryption, but configured key uses {algorithm}"
+            ),
+        )),
+    }
+}
+
+fn config_value(conn: &Connection, key: &str) -> Result<Option<String>, ProtocolError> {
+    conn.query_row(
+        "SELECT value FROM _config WHERE key = ?1",
+        params![key],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(sqlite_error)
+}
+
+fn set_config_value(conn: &Connection, key: &str, value: &str) -> Result<(), ProtocolError> {
+    conn.execute(
+        "INSERT INTO _config(key, value)
+         VALUES(?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )
+    .map(|_| ())
+    .map_err(sqlite_error)
+}
+
+fn has_user_tables(conn: &Connection) -> Result<bool, ProtocolError> {
+    conn.query_row("SELECT EXISTS(SELECT 1 FROM _tables)", [], |row| {
+        row.get::<_, bool>(0)
+    })
+    .map_err(sqlite_error)
 }
 
 impl Storage for SqliteStorage {
@@ -211,8 +326,8 @@ impl Storage for SqliteStorage {
         let definition = self.table_metadata(table_name)?.output;
         let encoded_key = EncodedKey::try_from(&key)?;
         let table_sql = quote_ident(&item_table_name(table_name));
-        let item_json = serde_json::to_string(&item).map_err(serde_error)?;
-        let item_size = item_json.len() as i64;
+        let item_json = encode_item_payload(&self.crypto, table_name, &encoded_key, &item)?;
+        let item_size = serde_json::to_string(&item).map_err(serde_error)?.len() as i64;
         let consumed_capacity = write_capacity(table_name, Some(&item));
 
         self.conn
@@ -237,7 +352,7 @@ impl Storage for SqliteStorage {
                     ],
                 )
                 .map_err(sqlite_error)?;
-            add_index_entries(&self.conn, &definition, &encoded_key, &item)?;
+            add_index_entries(&self.conn, &definition, &encoded_key, &item, &self.crypto)?;
             Ok(OperationResult::with_capacity((), consumed_capacity))
         })();
         finish_transaction(&self.conn, result)
@@ -256,7 +371,9 @@ impl Storage for SqliteStorage {
             )
             .optional()
             .map_err(sqlite_error)?;
-        let item = item_json.map(|value| decode_item(&value)).transpose()?;
+        let item = item_json
+            .map(|value| decode_item_payload(&self.crypto, table_name, &encoded_key, &value))
+            .transpose()?;
         let consumed_capacity = read_capacity(table_name, item.as_slice());
         Ok(OperationResult::with_capacity(item, consumed_capacity))
     }
@@ -279,7 +396,9 @@ impl Storage for SqliteStorage {
                 )
                 .optional()
                 .map_err(sqlite_error)?;
-            let item = item_json.map(|value| decode_item(&value)).transpose()?;
+            let item = item_json
+                .map(|value| decode_item_payload(&self.crypto, table_name, &encoded_key, &value))
+                .transpose()?;
             let consumed_capacity = write_capacity(table_name, item.as_ref());
             if item.is_some() {
                 remove_index_entries(&self.conn, &definition, &encoded_key)?;
@@ -304,8 +423,8 @@ impl Storage for SqliteStorage {
     ) -> StorageResult<ReadPage> {
         let definition = self.table_metadata(table_name)?.output;
         let mut rows = match index_name {
-            Some(index_name) => read_index_rows(&self.conn, &definition, index_name)?,
-            None => read_base_rows(&self.conn, &definition)?,
+            Some(index_name) => read_index_rows(&self.conn, &definition, index_name, &self.crypto)?,
+            None => read_base_rows(&self.conn, &definition, &self.crypto)?,
         };
         sort_rows(&mut rows, true);
         let start = exclusive_start_key
@@ -331,9 +450,17 @@ impl Storage for SqliteStorage {
         let partition_bytes = canonical_attr_bytes(partition)?;
         let mut rows = match index_name {
             Some(index_name) => {
-                read_index_partition_rows(&self.conn, &definition, index_name, &partition_bytes)?
+                read_index_partition_rows(
+                    &self.conn,
+                    &definition,
+                    index_name,
+                    &partition_bytes,
+                    &self.crypto,
+                )?
             }
-            None => read_base_partition_rows(&self.conn, &definition, &partition_bytes)?,
+            None => {
+                read_base_partition_rows(&self.conn, &definition, &partition_bytes, &self.crypto)?
+            }
         };
         rows.retain(|row| {
             sort_condition
@@ -434,6 +561,7 @@ fn add_index_entries(
     definition: &TableDefinition,
     base_key: &EncodedKey,
     item: &AttributeMap,
+    crypto: &PayloadCrypto,
 ) -> Result<(), ProtocolError> {
     for index in definition.secondary_indexes() {
         let Some(index_key) = index_key_from_item(&index.key_schema, item)? else {
@@ -441,7 +569,14 @@ fn add_index_entries(
         };
         let encoded_index_key = EncodedKey::try_from(&index_key)?;
         let projection = project_index_item(definition, index, item);
-        let projection_json = serde_json::to_string(&projection).map_err(serde_error)?;
+        let projection_json = encode_index_payload(
+            crypto,
+            &definition.name,
+            &index.name,
+            &encoded_index_key,
+            base_key,
+            &projection,
+        )?;
         let index_sql = quote_ident(&index_table_name(&definition.name, &index.name));
         conn.execute(
             &format!(
@@ -481,17 +616,19 @@ fn remove_index_entries(
 fn read_base_rows(
     conn: &Connection,
     definition: &TableDefinition,
+    crypto: &PayloadCrypto,
 ) -> Result<Vec<StoredRow>, ProtocolError> {
     let table_sql = quote_ident(&item_table_name(&definition.name));
     let mut stmt = conn
-        .prepare(&format!("SELECT item_json FROM {table_sql}"))
+        .prepare(&format!("SELECT pk, sk, item_json FROM {table_sql}"))
         .map_err(sqlite_error)?;
     let rows = stmt
-        .query_map([], |row| row.get::<_, String>(0))
+        .query_map([], read_payload_row)
         .map_err(sqlite_error)?;
     let mut values = Vec::new();
     for row in rows {
-        let item = decode_item(&row.map_err(sqlite_error)?)?;
+        let row = row.map_err(sqlite_error)?;
+        let item = decode_item_payload(crypto, &definition.name, &row.encoded_key, &row.payload)?;
         let base_key = key_from_item(&definition.key_schema, &item)?;
         values.push(StoredRow {
             base_order: CanonicalKey::try_from(&base_key)?,
@@ -507,17 +644,21 @@ fn read_base_partition_rows(
     conn: &Connection,
     definition: &TableDefinition,
     partition: &[u8],
+    crypto: &PayloadCrypto,
 ) -> Result<Vec<StoredRow>, ProtocolError> {
     let table_sql = quote_ident(&item_table_name(&definition.name));
     let mut stmt = conn
-        .prepare(&format!("SELECT item_json FROM {table_sql} WHERE pk = ?1"))
+        .prepare(&format!(
+            "SELECT pk, sk, item_json FROM {table_sql} WHERE pk = ?1"
+        ))
         .map_err(sqlite_error)?;
     let rows = stmt
-        .query_map(params![partition], |row| row.get::<_, String>(0))
+        .query_map(params![partition], read_payload_row)
         .map_err(sqlite_error)?;
     let mut values = Vec::new();
     for row in rows {
-        let item = decode_item(&row.map_err(sqlite_error)?)?;
+        let row = row.map_err(sqlite_error)?;
+        let item = decode_item_payload(crypto, &definition.name, &row.encoded_key, &row.payload)?;
         let base_key = key_from_item(&definition.key_schema, &item)?;
         values.push(StoredRow {
             base_order: CanonicalKey::try_from(&base_key)?,
@@ -533,25 +674,7 @@ fn read_index_rows(
     conn: &Connection,
     definition: &TableDefinition,
     index_name: &str,
-) -> Result<Vec<StoredRow>, ProtocolError> {
-    let index = definition
-        .secondary_index(index_name)
-        .ok_or_else(|| unknown_index(index_name))?;
-    let index_sql = quote_ident(&index_table_name(&definition.name, index_name));
-    let mut stmt = conn
-        .prepare(&format!("SELECT projection_json FROM {index_sql}"))
-        .map_err(sqlite_error)?;
-    let rows = stmt
-        .query_map([], |row| row.get::<_, String>(0))
-        .map_err(sqlite_error)?;
-    index_rows_from_json(definition, index, rows)
-}
-
-fn read_index_partition_rows(
-    conn: &Connection,
-    definition: &TableDefinition,
-    index_name: &str,
-    partition: &[u8],
+    crypto: &PayloadCrypto,
 ) -> Result<Vec<StoredRow>, ProtocolError> {
     let index = definition
         .secondary_index(index_name)
@@ -559,23 +682,54 @@ fn read_index_partition_rows(
     let index_sql = quote_ident(&index_table_name(&definition.name, index_name));
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT projection_json FROM {index_sql} WHERE gsi_pk = ?1"
+            "SELECT gsi_pk, gsi_sk, base_pk, base_sk, projection_json FROM {index_sql}"
         ))
         .map_err(sqlite_error)?;
     let rows = stmt
-        .query_map(params![partition], |row| row.get::<_, String>(0))
+        .query_map([], read_index_payload_row)
         .map_err(sqlite_error)?;
-    index_rows_from_json(definition, index, rows)
+    index_rows_from_json(definition, index, rows, crypto)
+}
+
+fn read_index_partition_rows(
+    conn: &Connection,
+    definition: &TableDefinition,
+    index_name: &str,
+    partition: &[u8],
+    crypto: &PayloadCrypto,
+) -> Result<Vec<StoredRow>, ProtocolError> {
+    let index = definition
+        .secondary_index(index_name)
+        .ok_or_else(|| unknown_index(index_name))?;
+    let index_sql = quote_ident(&index_table_name(&definition.name, index_name));
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT gsi_pk, gsi_sk, base_pk, base_sk, projection_json FROM {index_sql} WHERE gsi_pk = ?1"
+        ))
+        .map_err(sqlite_error)?;
+    let rows = stmt
+        .query_map(params![partition], read_index_payload_row)
+        .map_err(sqlite_error)?;
+    index_rows_from_json(definition, index, rows, crypto)
 }
 
 fn index_rows_from_json(
     definition: &TableDefinition,
     index: &SecondaryIndexDefinition,
-    rows: impl Iterator<Item = rusqlite::Result<String>>,
+    rows: impl Iterator<Item = rusqlite::Result<IndexPayloadRow>>,
+    crypto: &PayloadCrypto,
 ) -> Result<Vec<StoredRow>, ProtocolError> {
     let mut values = Vec::new();
     for row in rows {
-        let item = decode_item(&row.map_err(sqlite_error)?)?;
+        let row = row.map_err(sqlite_error)?;
+        let item = decode_index_payload(
+            crypto,
+            &definition.name,
+            &index.name,
+            &row.index_key,
+            &row.base_key,
+            &row.payload,
+        )?;
         let base_key = key_from_item(&definition.key_schema, &item)?;
         let order_key = key_from_item(&index.key_schema, &item)?;
         values.push(StoredRow {
@@ -633,6 +787,19 @@ struct StoredRow {
     base_order: CanonicalKey,
     order_key: CanonicalKey,
     item: AttributeMap,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PayloadRow {
+    encoded_key: EncodedKey,
+    payload: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IndexPayloadRow {
+    index_key: EncodedKey,
+    base_key: EncodedKey,
+    payload: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -866,8 +1033,117 @@ fn decode_table_definition(value: &str) -> Result<TableDefinition, ProtocolError
     serde_json::from_str(value).map_err(serde_error)
 }
 
-fn decode_item(value: &str) -> Result<AttributeMap, ProtocolError> {
-    serde_json::from_str(value).map_err(serde_error)
+fn encode_item_payload(
+    crypto: &PayloadCrypto,
+    table_name: &str,
+    key: &EncodedKey,
+    item: &AttributeMap,
+) -> Result<String, ProtocolError> {
+    let plaintext = serde_json::to_vec(item).map_err(serde_error)?;
+    let encoded = crypto
+        .encrypt(&item_payload_aad(table_name, key), &plaintext)
+        .map_err(crypto_error)?;
+    String::from_utf8(encoded).map_err(utf8_error)
+}
+
+fn decode_item_payload(
+    crypto: &PayloadCrypto,
+    table_name: &str,
+    key: &EncodedKey,
+    value: &str,
+) -> Result<AttributeMap, ProtocolError> {
+    let plaintext = crypto
+        .decrypt(&item_payload_aad(table_name, key), value.as_bytes())
+        .map_err(crypto_error)?;
+    serde_json::from_slice(&plaintext).map_err(serde_error)
+}
+
+fn encode_index_payload(
+    crypto: &PayloadCrypto,
+    table_name: &str,
+    index_name: &str,
+    index_key: &EncodedKey,
+    base_key: &EncodedKey,
+    item: &AttributeMap,
+) -> Result<String, ProtocolError> {
+    let plaintext = serde_json::to_vec(item).map_err(serde_error)?;
+    let encoded = crypto
+        .encrypt(
+            &index_payload_aad(table_name, index_name, index_key, base_key),
+            &plaintext,
+        )
+        .map_err(crypto_error)?;
+    String::from_utf8(encoded).map_err(utf8_error)
+}
+
+fn decode_index_payload(
+    crypto: &PayloadCrypto,
+    table_name: &str,
+    index_name: &str,
+    index_key: &EncodedKey,
+    base_key: &EncodedKey,
+    value: &str,
+) -> Result<AttributeMap, ProtocolError> {
+    let plaintext = crypto
+        .decrypt(
+            &index_payload_aad(table_name, index_name, index_key, base_key),
+            value.as_bytes(),
+        )
+        .map_err(crypto_error)?;
+    serde_json::from_slice(&plaintext).map_err(serde_error)
+}
+
+fn item_payload_aad(table_name: &str, key: &EncodedKey) -> Vec<u8> {
+    let mut aad = b"rustdb:v1:sqlite:item".to_vec();
+    push_aad_component(&mut aad, table_name.as_bytes());
+    push_aad_component(&mut aad, &key.partition);
+    push_aad_component(&mut aad, &key.sort);
+    aad
+}
+
+fn index_payload_aad(
+    table_name: &str,
+    index_name: &str,
+    index_key: &EncodedKey,
+    base_key: &EncodedKey,
+) -> Vec<u8> {
+    let mut aad = b"rustdb:v1:sqlite:index-projection".to_vec();
+    push_aad_component(&mut aad, table_name.as_bytes());
+    push_aad_component(&mut aad, index_name.as_bytes());
+    push_aad_component(&mut aad, &index_key.partition);
+    push_aad_component(&mut aad, &index_key.sort);
+    push_aad_component(&mut aad, &base_key.partition);
+    push_aad_component(&mut aad, &base_key.sort);
+    aad
+}
+
+fn push_aad_component(aad: &mut Vec<u8>, value: &[u8]) {
+    aad.extend_from_slice(&(value.len() as u64).to_be_bytes());
+    aad.extend_from_slice(value);
+}
+
+fn read_payload_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PayloadRow> {
+    Ok(PayloadRow {
+        encoded_key: EncodedKey {
+            partition: row.get(0)?,
+            sort: row.get(1)?,
+        },
+        payload: row.get(2)?,
+    })
+}
+
+fn read_index_payload_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<IndexPayloadRow> {
+    Ok(IndexPayloadRow {
+        index_key: EncodedKey {
+            partition: row.get(0)?,
+            sort: row.get(1)?,
+        },
+        base_key: EncodedKey {
+            partition: row.get(2)?,
+            sort: row.get(3)?,
+        },
+        payload: row.get(4)?,
+    })
 }
 
 fn finish_transaction<T>(
@@ -921,6 +1197,20 @@ fn serde_error(error: serde_json::Error) -> ProtocolError {
     )
 }
 
+fn crypto_error(error: impl std::error::Error) -> ProtocolError {
+    ProtocolError::new(
+        ErrorKind::InternalServerError,
+        format!("Encryption error: {error}"),
+    )
+}
+
+fn utf8_error(error: std::string::FromUtf8Error) -> ProtocolError {
+    ProtocolError::new(
+        ErrorKind::InternalServerError,
+        format!("UTF-8 error: {error}"),
+    )
+}
+
 fn io_error(error: std::io::Error) -> ProtocolError {
     ProtocolError::new(
         ErrorKind::InternalServerError,
@@ -932,12 +1222,25 @@ fn io_error(error: std::io::Error) -> ProtocolError {
 mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    use rustdb_crypto::{EncryptionAlgorithm, LocalEncryptionKey, PayloadCrypto};
+
     use super::*;
 
     #[test]
     fn storage_trait_contract() {
         let mut storage = SqliteStorage::in_memory().unwrap();
         rustdb_storage::test_support::run_storage_contract(&mut storage);
+    }
+
+    #[test]
+    fn encrypted_storage_trait_contract() {
+        for algorithm in [
+            EncryptionAlgorithm::XChaCha20Poly1305,
+            EncryptionAlgorithm::Aes256Gcm,
+        ] {
+            let mut storage = SqliteStorage::in_memory_encrypted(crypto(algorithm, 1)).unwrap();
+            rustdb_storage::test_support::run_storage_contract(&mut storage);
+        }
     }
 
     #[test]
@@ -967,6 +1270,74 @@ mod tests {
             .output
             .unwrap();
         assert_eq!(item["name"], AttributeValue::S("Ada".to_string()));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn encrypted_payloads_persist_without_plaintext_values() {
+        for algorithm in [
+            EncryptionAlgorithm::XChaCha20Poly1305,
+            EncryptionAlgorithm::Aes256Gcm,
+        ] {
+            let path = temp_path(algorithm.key_file_name());
+            let secret = format!("secret-value-{}", algorithm.key_file_name());
+            {
+                let mut storage = SqliteStorage::open_encrypted(&path, crypto(algorithm, 7))
+                    .unwrap();
+                storage.create_table(table("Users")).unwrap();
+                storage
+                    .put_item(
+                        "Users",
+                        Key::new(AttributeValue::S("user#1".to_string()), None),
+                        item("user#1", &secret),
+                    )
+                    .unwrap();
+            }
+
+            let raw = std::fs::read(&path).unwrap();
+            assert!(
+                !String::from_utf8_lossy(&raw).contains(&secret),
+                "SQLite file should not contain plaintext item values for {}",
+                algorithm.name()
+            );
+
+            let storage = SqliteStorage::open_encrypted(&path, crypto(algorithm, 7)).unwrap();
+            let item = storage
+                .get_item(
+                    "Users",
+                    &Key::new(AttributeValue::S("user#1".to_string()), None),
+                )
+                .unwrap()
+                .output
+                .unwrap();
+            assert_eq!(item["name"], AttributeValue::S(secret));
+
+            assert!(SqliteStorage::open(&path).is_err());
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn encrypted_database_rejects_wrong_key() {
+        let path = temp_path("wrong-key");
+        {
+            let mut storage = SqliteStorage::open_encrypted(
+                &path,
+                crypto(EncryptionAlgorithm::XChaCha20Poly1305, 3),
+            )
+            .unwrap();
+            storage.create_table(table("Users")).unwrap();
+        }
+
+        let error = match SqliteStorage::open_encrypted(
+            &path,
+            crypto(EncryptionAlgorithm::XChaCha20Poly1305, 4),
+        ) {
+            Ok(_) => panic!("wrong key should not open encrypted SQLite database"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind, ErrorKind::InternalServerError);
+        assert!(error.message.contains("Encryption error"));
         let _ = std::fs::remove_file(path);
     }
 
@@ -1046,5 +1417,9 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir().join(format!("rustdb-{name}-{}-{id}.sqlite", std::process::id()))
+    }
+
+    fn crypto(algorithm: EncryptionAlgorithm, byte: u8) -> PayloadCrypto {
+        PayloadCrypto::local(LocalEncryptionKey::new(algorithm, [byte; 32]))
     }
 }

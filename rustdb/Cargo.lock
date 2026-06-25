@@ -648,6 +648,7 @@ name = "rustdb-storage-sqlite"
 version = "0.2.0"
 dependencies = [
  "rusqlite",
+ "rustdb-crypto",
  "rustdb-protocol",
  "rustdb-storage",
  "serde_json",
