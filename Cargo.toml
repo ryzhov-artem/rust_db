@@ -28,6 +28,7 @@ path = "rustdb/crates/cli/src/main.rs"
 required-features = ["cli"]
 
 [dependencies]
+rustdb-crypto = { path = "rustdb/crates/crypto" }
 rustdb-engine = { path = "rustdb/crates/engine" }
 rustdb-http = { path = "rustdb/crates/http" }
 rustdb-observability = { path = "rustdb/crates/observability" }

@@ -1,7 +1,9 @@
 use std::env;
 use std::error::Error;
+use std::fs;
 use std::process::ExitCode;
 
+use rustdb_crypto::{LocalEncryptionKey, PayloadCrypto};
 use rustdb_engine::Engine;
 use rustdb_http::{CompatMode, HttpConfig, local_addr, serve, serve_serial};
 use rustdb_observability::{
@@ -60,10 +62,16 @@ async fn run() -> Result<(), Box<dyn Error>> {
 }
 
 async fn serve_command(cli: Cli) -> Result<(), Box<dyn Error>> {
+    if cli.encryption_key_file.is_some() && cli.db_path.is_none() {
+        return Err("--encryption-key-file requires --db-path".into());
+    }
+
     let addr = local_addr(&cli.host, cli.port)?;
     let listener = TcpListener::bind(addr).await?;
     let actual_addr = listener.local_addr()?;
     let observability = ObservabilityHandle::new(cli.observability_config())?;
+    let encryption = load_payload_crypto(cli.encryption_key_file.as_deref())?;
+    let encryption_label = encryption.algorithm_name().unwrap_or("none").to_string();
 
     if let Some(db_path) = cli.db_path.as_deref() {
         let config = http_config(&cli, &observability, actual_addr, "sqlite");
@@ -74,17 +82,30 @@ async fn serve_command(cli: Cli) -> Result<(), Box<dyn Error>> {
             cli.compat,
             cli.admin_api,
             Some(db_path),
+            &encryption_label,
         );
         println!(
             "{}",
-            startup_banner(actual_addr, "sqlite", cli.compat, Some(db_path))
+            startup_banner(
+                actual_addr,
+                "sqlite",
+                cli.compat,
+                Some(db_path),
+                &encryption_label,
+            )
         );
-        let storage = ObservedStorage::new(SqliteStorage::open(db_path)?, "sqlite", observability);
+        let storage = if encryption.is_encrypted() {
+            SqliteStorage::open_encrypted(db_path, encryption)?
+        } else {
+            SqliteStorage::open(db_path)?
+        };
+        let storage = ObservedStorage::new(storage, "sqlite", observability);
         let engine = Engine::new(storage);
         tracing::info!(
             %actual_addr,
             compat = ?cli.compat,
             db_path,
+            encryption = %encryption_label,
             "rustdb-server listening with sqlite storage"
         );
         serve_serial(listener, engine, config).await?;
@@ -97,10 +118,11 @@ async fn serve_command(cli: Cli) -> Result<(), Box<dyn Error>> {
             cli.compat,
             cli.admin_api,
             None,
+            &encryption_label,
         );
         println!(
             "{}",
-            startup_banner(actual_addr, "memory", cli.compat, None)
+            startup_banner(actual_addr, "memory", cli.compat, None, &encryption_label)
         );
         let storage = ObservedStorage::new(MemoryStorage::new(), "memory", observability);
         let engine = Engine::new(storage);
@@ -137,6 +159,7 @@ struct Cli {
     port: u16,
     compat: CompatMode,
     db_path: Option<String>,
+    encryption_key_file: Option<String>,
     log_level: LogLevel,
     log_format: LogFormat,
     log_file: Option<String>,
@@ -255,6 +278,11 @@ impl Cli {
                             format!("--db-path requires a value\n{}", help_text())
                         })?);
                 }
+                "--encryption-key-file" => {
+                    cli.encryption_key_file = Some(args.next().ok_or_else(|| {
+                        format!("--encryption-key-file requires a value\n{}", help_text())
+                    })?);
+                }
                 "--log-level" => {
                     let value = args
                         .next()
@@ -313,6 +341,7 @@ impl Default for Cli {
             port: 8002,
             compat: CompatMode::AwsSdk,
             db_path: None,
+            encryption_key_file: None,
             log_level: LogLevel::Info,
             log_format: LogFormat::Text,
             log_file: None,
@@ -366,6 +395,7 @@ fn emit_server_started(
     compat: CompatMode,
     admin_api: bool,
     db_path: Option<&str>,
+    encryption: &str,
 ) {
     let mut event = RustDbEvent::new(EventKind::ServerStarted, EventLevel::Info)
         .operation("ServerStarted")
@@ -373,7 +403,8 @@ fn emit_server_started(
         .detail("version", env!("CARGO_PKG_VERSION"))
         .detail("address", format!("http://{actual_addr}"))
         .detail("compat", compat_name(compat))
-        .detail("admin_api", admin_api);
+        .detail("admin_api", admin_api)
+        .detail("encryption", encryption);
     if let Some(db_path) = db_path {
         event = event.detail("db_path", db_path);
     }
@@ -398,6 +429,7 @@ Website:    {WEBSITE_URL}
 
 Usage:
   rustdb-server [serve] [--host 127.0.0.1] [--port 8002] [--compat aws-sdk|fast-tests] [--db-path data.sqlite]
+                  [--encryption-key-file rustdb.key]
                   [--log-level info] [--log-format text] [--log-file events.jsonl]
                   [--observability basic] [--event-buffer 10000] [--admin-api]
   rustdb-server --help
@@ -413,6 +445,8 @@ Options:
   --port      Bind port, default 8002
   --compat    Compatibility mode: aws-sdk or fast-tests
   --db-path   Use persistent SQLite storage instead of memory
+  --encryption-key-file
+              Use local SQLite payload encryption with a RustDB key file
   --log-level      trace, debug, info, warn, or error; default info
   --log-format     text or json; default text
   --log-file       Write structured RustDB events as JSONL
@@ -429,6 +463,7 @@ fn startup_banner(
     storage: &str,
     compat: CompatMode,
     db_path: Option<&str>,
+    encryption: &str,
 ) -> String {
     let db_path = db_path
         .map(|path| format!("\nDatabase:   {path}"))
@@ -443,11 +478,22 @@ Repository: {REPOSITORY_URL}
 Website:    {WEBSITE_URL}
 Listening:  http://{actual_addr}
 Storage:    {storage}{db_path}
+Encryption: {encryption}
 Compat:     {}
 ",
         env!("CARGO_PKG_VERSION"),
         compat_name(compat),
     )
+}
+
+fn load_payload_crypto(path: Option<&str>) -> Result<PayloadCrypto, Box<dyn Error>> {
+    let Some(path) = path else {
+        return Ok(PayloadCrypto::plain());
+    };
+    let key = fs::read_to_string(path)?;
+    Ok(PayloadCrypto::local(LocalEncryptionKey::parse_key_file(
+        &key,
+    )?))
 }
 
 fn compat_name(compat: CompatMode) -> &'static str {
@@ -473,6 +519,8 @@ mod tests {
             "fast-tests".to_string(),
             "--db-path".to_string(),
             "data.sqlite".to_string(),
+            "--encryption-key-file".to_string(),
+            "rustdb.key".to_string(),
         ])
         .unwrap();
 
@@ -483,6 +531,7 @@ mod tests {
                 port: 8002,
                 compat: CompatMode::FastTests,
                 db_path: Some("data.sqlite".to_string()),
+                encryption_key_file: Some("rustdb.key".to_string()),
                 log_level: LogLevel::Info,
                 log_format: LogFormat::Text,
                 log_file: None,
@@ -502,6 +551,7 @@ mod tests {
                 port: 8002,
                 compat: CompatMode::AwsSdk,
                 db_path: None,
+                encryption_key_file: None,
                 log_level: LogLevel::Info,
                 log_format: LogFormat::Text,
                 log_file: None,
@@ -536,6 +586,7 @@ mod tests {
         assert!(help.contains(REPOSITORY_URL));
         assert!(help.contains(WEBSITE_URL));
         assert!(help.contains("rustdb-server --version"));
+        assert!(help.contains("--encryption-key-file"));
         assert!(help.contains("--admin-api"));
         assert!(help.contains("--observability"));
 
@@ -555,6 +606,7 @@ mod tests {
             "sqlite",
             CompatMode::AwsSdk,
             Some("data.sqlite"),
+            "AES-256-GCM",
         );
 
         assert!(banner.contains(BANNER_ART));
@@ -567,6 +619,7 @@ mod tests {
         assert!(banner.contains("Listening:  http://127.0.0.1:8002"));
         assert!(banner.contains("Storage:    sqlite"));
         assert!(banner.contains("Database:   data.sqlite"));
+        assert!(banner.contains("Encryption: AES-256-GCM"));
         assert!(banner.contains("Compat:     aws-sdk"));
     }
 
