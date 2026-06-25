@@ -337,7 +337,9 @@ mod tests {
             let plaintext = br#"{"pk":{"S":"user#1"},"name":{"S":"Ada"}}"#;
             let ciphertext = crypto.encrypt(aad, plaintext).unwrap();
             assert_ne!(ciphertext, plaintext);
-            assert!(is_encrypted_payload(std::str::from_utf8(&ciphertext).unwrap()));
+            assert!(is_encrypted_payload(
+                std::str::from_utf8(&ciphertext).unwrap()
+            ));
             assert_eq!(crypto.decrypt(aad, &ciphertext).unwrap(), plaintext);
         }
     }
@@ -354,12 +356,10 @@ mod tests {
 
     #[test]
     fn plaintext_provider_rejects_encrypted_payloads() {
-        let encrypted = PayloadCrypto::local(LocalEncryptionKey::new(
-            EncryptionAlgorithm::Aes256Gcm,
-            KEY,
-        ))
-        .encrypt(b"aad", b"payload")
-        .unwrap();
+        let encrypted =
+            PayloadCrypto::local(LocalEncryptionKey::new(EncryptionAlgorithm::Aes256Gcm, KEY))
+                .encrypt(b"aad", b"payload")
+                .unwrap();
         assert!(PayloadCrypto::plain().decrypt(b"aad", &encrypted).is_err());
     }
 }

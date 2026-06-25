@@ -449,15 +449,13 @@ impl Storage for SqliteStorage {
         let definition = self.table_metadata(table_name)?.output;
         let partition_bytes = canonical_attr_bytes(partition)?;
         let mut rows = match index_name {
-            Some(index_name) => {
-                read_index_partition_rows(
-                    &self.conn,
-                    &definition,
-                    index_name,
-                    &partition_bytes,
-                    &self.crypto,
-                )?
-            }
+            Some(index_name) => read_index_partition_rows(
+                &self.conn,
+                &definition,
+                index_name,
+                &partition_bytes,
+                &self.crypto,
+            )?,
             None => {
                 read_base_partition_rows(&self.conn, &definition, &partition_bytes, &self.crypto)?
             }
@@ -622,9 +620,7 @@ fn read_base_rows(
     let mut stmt = conn
         .prepare(&format!("SELECT pk, sk, item_json FROM {table_sql}"))
         .map_err(sqlite_error)?;
-    let rows = stmt
-        .query_map([], read_payload_row)
-        .map_err(sqlite_error)?;
+    let rows = stmt.query_map([], read_payload_row).map_err(sqlite_error)?;
     let mut values = Vec::new();
     for row in rows {
         let row = row.map_err(sqlite_error)?;
@@ -1282,8 +1278,8 @@ mod tests {
             let path = temp_path(algorithm.key_file_name());
             let secret = format!("secret-value-{}", algorithm.key_file_name());
             {
-                let mut storage = SqliteStorage::open_encrypted(&path, crypto(algorithm, 7))
-                    .unwrap();
+                let mut storage =
+                    SqliteStorage::open_encrypted(&path, crypto(algorithm, 7)).unwrap();
                 storage.create_table(table("Users")).unwrap();
                 storage
                     .put_item(
