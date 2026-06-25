@@ -29,6 +29,10 @@ to be investigated.
   requests.
 - In-memory storage backend, used by default.
 - SQLite storage backend enabled with `--db-path`.
+- Optional SQLite payload encryption with `--encryption-key-file`.
+- Optional local observability with structured event logging and admin
+  endpoints when enabled with `--observability`, `--log-file`, and
+  `--admin-api`.
 - Table lifecycle operations: `CreateTable`, `DescribeTable`, `ListTables`,
   and `DeleteTable`.
 - Item operations: `PutItem`, `GetItem`, `DeleteItem`, and `UpdateItem`.
@@ -49,11 +53,15 @@ to be investigated.
 
 ## Quick start
 
-Install the server binary from Git:
+Install the server binary from the repository default branch:
 
 ```bash
-cargo install --git https://github.com/ryzhov-artem/rust_db.git rustdb-server
+cargo install --git https://github.com/ryzhov-artem/rust_db.git rustdb-server --locked
 ```
+
+This installs the `rustdb-server` package from the repository default branch
+and places the `rustdb-server` executable in Cargo's binary directory. It does
+not install `rustdbctl`, and it does not combine feature branches.
 
 Start with default settings:
 
@@ -83,6 +91,37 @@ Expected response:
 
 ```json
 {"status":"ok","service":"rustdb"}
+```
+
+## Installation variants
+
+Until these features are merged into a release branch or tag, select the build
+by branch name:
+
+```bash
+# default server from main
+cargo install --git https://github.com/ryzhov-artem/rust_db.git rustdb-server --locked --force
+
+# observability-enabled server
+cargo install --git https://github.com/ryzhov-artem/rust_db.git --branch feat/observability-backend rustdb-server --locked --force
+
+# rustdbctl from the observability branch
+cargo install --git https://github.com/ryzhov-artem/rust_db.git --branch feat/observability-backend rustdb-cli --bin rustdbctl --locked --force
+
+# encryption-enabled server
+cargo install --git https://github.com/ryzhov-artem/rust_db.git --branch feat/encryption rustdb-server --locked --force
+
+# combined observability + encryption server
+cargo install --git https://github.com/ryzhov-artem/rust_db.git --branch feat/observability-encryption rustdb-server --locked --force
+
+# rustdbctl from the combined branch
+cargo install --git https://github.com/ryzhov-artem/rust_db.git --branch feat/observability-encryption rustdb-cli --bin rustdbctl --locked --force
+```
+
+For reproducible installs, prefer a release tag once one exists:
+
+```bash
+cargo install --git https://github.com/ryzhov-artem/rust_db.git --tag v2.0.0 rustdb-server --locked
 ```
 
 ## AWS CLI example
