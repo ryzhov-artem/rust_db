@@ -1465,9 +1465,7 @@ mod tests {
 
         let first = tokio::spawn({
             let body = body.clone();
-            async move {
-                post(&addr, "GetItem", &body, DYNAMODB_JSON_CONTENT_TYPE, false).await
-            }
+            async move { post(&addr, "GetItem", &body, DYNAMODB_JSON_CONTENT_TYPE, false).await }
         });
         let second = tokio::spawn(async move {
             post(&addr, "GetItem", &body, DYNAMODB_JSON_CONTENT_TYPE, false).await
