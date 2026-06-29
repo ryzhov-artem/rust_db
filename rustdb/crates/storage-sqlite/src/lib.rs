@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, params};
+use rustdb_checksum::crc32c;
 use rustdb_crypto::{EncryptionProvider, PayloadCrypto};
 use rustdb_protocol::{
     AttributeMap, AttributeValue, DynamoNumber, ErrorKind, IndexProjection, Key, KeySchema,
@@ -16,28 +17,77 @@ const ENCRYPTION_CONFIG_KEY: &str = "payload_encryption";
 const ENCRYPTION_CHECK_CONFIG_KEY: &str = "payload_encryption_check";
 const ENCRYPTION_CHECK_AAD: &[u8] = b"rustdb:v1:sqlite:encryption-check";
 const ENCRYPTION_CHECK_PLAINTEXT: &[u8] = b"rustdb-sqlite-payload-encryption-v1";
+const ROW_CHECKSUM_CONFIG_KEY: &str = "row_checksum";
+const ROW_CHECKSUM_CRC32C: &str = "crc32c";
 
 pub struct SqliteStorage {
     conn: Connection,
     path: Option<PathBuf>,
     crypto: PayloadCrypto,
+    row_checksums: RowChecksumMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowChecksumMode {
+    Disabled,
+    Crc32c,
+}
+
+impl RowChecksumMode {
+    fn config_value(self) -> Option<&'static str> {
+        match self {
+            Self::Disabled => None,
+            Self::Crc32c => Some(ROW_CHECKSUM_CRC32C),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SqliteStorageOptions {
+    crypto: PayloadCrypto,
+    row_checksums: RowChecksumMode,
+}
+
+impl Default for SqliteStorageOptions {
+    fn default() -> Self {
+        Self {
+            crypto: PayloadCrypto::plain(),
+            row_checksums: RowChecksumMode::Disabled,
+        }
+    }
+}
+
+impl SqliteStorageOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_crypto(mut self, crypto: PayloadCrypto) -> Self {
+        self.crypto = crypto;
+        self
+    }
+
+    pub fn with_row_checksums(mut self, row_checksums: RowChecksumMode) -> Self {
+        self.row_checksums = row_checksums;
+        self
+    }
 }
 
 impl SqliteStorage {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, ProtocolError> {
-        Self::open_with_crypto(path, PayloadCrypto::plain())
+        Self::open_with_options(path, SqliteStorageOptions::default())
     }
 
     pub fn open_encrypted(
         path: impl AsRef<Path>,
         crypto: PayloadCrypto,
     ) -> Result<Self, ProtocolError> {
-        Self::open_with_crypto(path, crypto)
+        Self::open_with_options(path, SqliteStorageOptions::default().with_crypto(crypto))
     }
 
-    fn open_with_crypto(
+    pub fn open_with_options(
         path: impl AsRef<Path>,
-        crypto: PayloadCrypto,
+        options: SqliteStorageOptions,
     ) -> Result<Self, ProtocolError> {
         let path = path.as_ref();
         if let Some(parent) = path
@@ -47,20 +97,20 @@ impl SqliteStorage {
             std::fs::create_dir_all(parent).map_err(io_error)?;
         }
         let conn = Connection::open(path).map_err(sqlite_error)?;
-        Self::from_connection(conn, Some(path.to_path_buf()), crypto)
+        Self::from_connection(conn, Some(path.to_path_buf()), options)
     }
 
     pub fn in_memory() -> Result<Self, ProtocolError> {
-        Self::in_memory_with_crypto(PayloadCrypto::plain())
+        Self::in_memory_with_options(SqliteStorageOptions::default())
     }
 
     pub fn in_memory_encrypted(crypto: PayloadCrypto) -> Result<Self, ProtocolError> {
-        Self::in_memory_with_crypto(crypto)
+        Self::in_memory_with_options(SqliteStorageOptions::default().with_crypto(crypto))
     }
 
-    fn in_memory_with_crypto(crypto: PayloadCrypto) -> Result<Self, ProtocolError> {
+    pub fn in_memory_with_options(options: SqliteStorageOptions) -> Result<Self, ProtocolError> {
         let conn = Connection::open_in_memory().map_err(sqlite_error)?;
-        Self::from_connection(conn, None, crypto)
+        Self::from_connection(conn, None, options)
     }
 
     pub fn reset(&mut self) -> Result<(), ProtocolError> {
@@ -113,6 +163,7 @@ impl SqliteStorage {
         let conn = Connection::open(&db_path).map_err(sqlite_error)?;
         initialize_connection(&conn)?;
         validate_encryption_config(&conn, &self.crypto)?;
+        validate_row_checksum_config(&conn, self.row_checksums)?;
         self.conn = conn;
         Ok(())
     }
@@ -120,11 +171,17 @@ impl SqliteStorage {
     fn from_connection(
         conn: Connection,
         path: Option<PathBuf>,
-        crypto: PayloadCrypto,
+        options: SqliteStorageOptions,
     ) -> Result<Self, ProtocolError> {
         initialize_connection(&conn)?;
-        validate_encryption_config(&conn, &crypto)?;
-        Ok(Self { conn, path, crypto })
+        validate_encryption_config(&conn, &options.crypto)?;
+        validate_row_checksum_config(&conn, options.row_checksums)?;
+        Ok(Self {
+            conn,
+            path,
+            crypto: options.crypto,
+            row_checksums: options.row_checksums,
+        })
     }
 
     fn table_definitions(&self) -> Result<Vec<TableDefinition>, ProtocolError> {
@@ -219,6 +276,36 @@ fn validate_encryption_config(
     }
 }
 
+fn validate_row_checksum_config(
+    conn: &Connection,
+    row_checksums: RowChecksumMode,
+) -> Result<(), ProtocolError> {
+    let configured = config_value(conn, ROW_CHECKSUM_CONFIG_KEY)?;
+    match (configured.as_deref(), row_checksums.config_value()) {
+        (None, None) => Ok(()),
+        (None, Some(value)) => {
+            if has_user_tables(conn)? {
+                return Err(ProtocolError::new(
+                    ErrorKind::ValidationException,
+                    "Cannot enable SQLite row checksums for an existing database with tables",
+                ));
+            }
+            set_config_value(conn, ROW_CHECKSUM_CONFIG_KEY, value)
+        }
+        (Some(configured), Some(value)) if configured == value => Ok(()),
+        (Some(configured), None) => Err(ProtocolError::new(
+            ErrorKind::ValidationException,
+            format!("SQLite database requires row checksum mode {configured}"),
+        )),
+        (Some(configured), Some(value)) => Err(ProtocolError::new(
+            ErrorKind::ValidationException,
+            format!(
+                "SQLite database uses {configured} row checksums, but configured mode is {value}"
+            ),
+        )),
+    }
+}
+
 fn config_value(conn: &Connection, key: &str) -> Result<Option<String>, ProtocolError> {
     conn.query_row(
         "SELECT value FROM _config WHERE key = ?1",
@@ -260,7 +347,7 @@ impl Storage for SqliteStorage {
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(sqlite_error)?;
         let result = (|| {
-            create_physical_tables(&self.conn, &definition)?;
+            create_physical_tables(&self.conn, &definition, self.row_checksums)?;
             let metadata_json = serde_json::to_string(&definition).map_err(serde_error)?;
             self.conn
                 .execute(
@@ -327,6 +414,7 @@ impl Storage for SqliteStorage {
         let encoded_key = EncodedKey::try_from(&key)?;
         let table_sql = quote_ident(&item_table_name(table_name));
         let item_json = encode_item_payload(&self.crypto, table_name, &encoded_key, &item)?;
+        let item_checksum = checksum_value(self.row_checksums, &item_json);
         let item_size = serde_json::to_string(&item).map_err(serde_error)?.len() as i64;
         let consumed_capacity = write_capacity(table_name, Some(&item));
 
@@ -335,24 +423,53 @@ impl Storage for SqliteStorage {
             .map_err(sqlite_error)?;
         let result = (|| {
             remove_index_entries(&self.conn, &definition, &encoded_key)?;
-            self.conn
-                .execute(
-                    &format!(
-                        "INSERT INTO {table_sql}(pk, sk, item_json, item_size)
-                         VALUES(?1, ?2, ?3, ?4)
-                         ON CONFLICT(pk, sk) DO UPDATE SET
-                         item_json = excluded.item_json,
-                         item_size = excluded.item_size"
-                    ),
-                    params![
-                        &encoded_key.partition,
-                        &encoded_key.sort,
-                        item_json,
-                        item_size
-                    ],
-                )
-                .map_err(sqlite_error)?;
-            add_index_entries(&self.conn, &definition, &encoded_key, &item, &self.crypto)?;
+            if let Some(item_checksum) = item_checksum {
+                self.conn
+                    .execute(
+                        &format!(
+                            "INSERT INTO {table_sql}(pk, sk, item_json, item_size, item_crc32c)
+                             VALUES(?1, ?2, ?3, ?4, ?5)
+                             ON CONFLICT(pk, sk) DO UPDATE SET
+                             item_json = excluded.item_json,
+                             item_size = excluded.item_size,
+                             item_crc32c = excluded.item_crc32c"
+                        ),
+                        params![
+                            &encoded_key.partition,
+                            &encoded_key.sort,
+                            item_json,
+                            item_size,
+                            item_checksum
+                        ],
+                    )
+                    .map_err(sqlite_error)?;
+            } else {
+                self.conn
+                    .execute(
+                        &format!(
+                            "INSERT INTO {table_sql}(pk, sk, item_json, item_size)
+                             VALUES(?1, ?2, ?3, ?4)
+                             ON CONFLICT(pk, sk) DO UPDATE SET
+                             item_json = excluded.item_json,
+                             item_size = excluded.item_size"
+                        ),
+                        params![
+                            &encoded_key.partition,
+                            &encoded_key.sort,
+                            item_json,
+                            item_size
+                        ],
+                    )
+                    .map_err(sqlite_error)?;
+            }
+            add_index_entries(
+                &self.conn,
+                &definition,
+                &encoded_key,
+                &item,
+                &self.crypto,
+                self.row_checksums,
+            )?;
             Ok(OperationResult::with_capacity((), consumed_capacity))
         })();
         finish_transaction(&self.conn, result)
@@ -362,17 +479,21 @@ impl Storage for SqliteStorage {
         let definition = self.table_metadata(table_name)?.output;
         let encoded_key = EncodedKey::try_from(key)?;
         let table_sql = quote_ident(&item_table_name(&definition.name));
-        let item_json = self
+        let select = base_payload_select(self.row_checksums);
+        let item_row = self
             .conn
             .query_row(
-                &format!("SELECT item_json FROM {table_sql} WHERE pk = ?1 AND sk = ?2"),
+                &format!("SELECT {select} FROM {table_sql} WHERE pk = ?1 AND sk = ?2"),
                 params![&encoded_key.partition, &encoded_key.sort],
-                |row| row.get::<_, String>(0),
+                |row| read_payload_row(row, self.row_checksums),
             )
             .optional()
             .map_err(sqlite_error)?;
-        let item = item_json
-            .map(|value| decode_item_payload(&self.crypto, table_name, &encoded_key, &value))
+        let item = item_row
+            .map(|row| {
+                verify_payload_checksum(self.row_checksums, "item_json", &row.payload, row.crc32c)?;
+                decode_item_payload(&self.crypto, table_name, &row.encoded_key, &row.payload)
+            })
             .transpose()?;
         let consumed_capacity = read_capacity(table_name, item.as_slice());
         Ok(OperationResult::with_capacity(item, consumed_capacity))
@@ -387,17 +508,26 @@ impl Storage for SqliteStorage {
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(sqlite_error)?;
         let result = (|| {
-            let item_json = self
+            let select = base_payload_select(self.row_checksums);
+            let item_row = self
                 .conn
                 .query_row(
-                    &format!("SELECT item_json FROM {table_sql} WHERE pk = ?1 AND sk = ?2"),
+                    &format!("SELECT {select} FROM {table_sql} WHERE pk = ?1 AND sk = ?2"),
                     params![&encoded_key.partition, &encoded_key.sort],
-                    |row| row.get::<_, String>(0),
+                    |row| read_payload_row(row, self.row_checksums),
                 )
                 .optional()
                 .map_err(sqlite_error)?;
-            let item = item_json
-                .map(|value| decode_item_payload(&self.crypto, table_name, &encoded_key, &value))
+            let item = item_row
+                .map(|row| {
+                    verify_payload_checksum(
+                        self.row_checksums,
+                        "item_json",
+                        &row.payload,
+                        row.crc32c,
+                    )?;
+                    decode_item_payload(&self.crypto, table_name, &row.encoded_key, &row.payload)
+                })
                 .transpose()?;
             let consumed_capacity = write_capacity(table_name, item.as_ref());
             if item.is_some() {
@@ -423,8 +553,14 @@ impl Storage for SqliteStorage {
     ) -> StorageResult<ReadPage> {
         let definition = self.table_metadata(table_name)?.output;
         let mut rows = match index_name {
-            Some(index_name) => read_index_rows(&self.conn, &definition, index_name, &self.crypto)?,
-            None => read_base_rows(&self.conn, &definition, &self.crypto)?,
+            Some(index_name) => read_index_rows(
+                &self.conn,
+                &definition,
+                index_name,
+                &self.crypto,
+                self.row_checksums,
+            )?,
+            None => read_base_rows(&self.conn, &definition, &self.crypto, self.row_checksums)?,
         };
         sort_rows(&mut rows, true);
         let start = exclusive_start_key
@@ -455,10 +591,15 @@ impl Storage for SqliteStorage {
                 index_name,
                 &partition_bytes,
                 &self.crypto,
+                self.row_checksums,
             )?,
-            None => {
-                read_base_partition_rows(&self.conn, &definition, &partition_bytes, &self.crypto)?
-            }
+            None => read_base_partition_rows(
+                &self.conn,
+                &definition,
+                &partition_bytes,
+                &self.crypto,
+                self.row_checksums,
+            )?,
         };
         rows.retain(|row| {
             sort_condition
@@ -504,14 +645,22 @@ fn table_exists(conn: &Connection, table_name: &str) -> Result<bool, ProtocolErr
 fn create_physical_tables(
     conn: &Connection,
     definition: &TableDefinition,
+    row_checksums: RowChecksumMode,
 ) -> Result<(), ProtocolError> {
     let table_sql = quote_ident(&item_table_name(&definition.name));
+    let item_checksum_column = match row_checksums {
+        RowChecksumMode::Disabled => "",
+        RowChecksumMode::Crc32c => {
+            ",
+             item_crc32c INTEGER NOT NULL"
+        }
+    };
     conn.execute_batch(&format!(
         "CREATE TABLE {table_sql}(
              pk BLOB NOT NULL,
              sk BLOB NOT NULL,
              item_json TEXT NOT NULL,
-             item_size INTEGER NOT NULL,
+             item_size INTEGER NOT NULL{item_checksum_column},
              PRIMARY KEY(pk, sk)
          );"
     ))
@@ -523,13 +672,20 @@ fn create_physical_tables(
             "{}__base",
             index_table_name(&definition.name, &index.name)
         ));
+        let projection_checksum_column = match row_checksums {
+            RowChecksumMode::Disabled => "",
+            RowChecksumMode::Crc32c => {
+                ",
+                 projection_crc32c INTEGER NOT NULL"
+            }
+        };
         conn.execute_batch(&format!(
             "CREATE TABLE {index_sql}(
                  gsi_pk BLOB NOT NULL,
                  gsi_sk BLOB NOT NULL,
                  base_pk BLOB NOT NULL,
                  base_sk BLOB NOT NULL,
-                 projection_json TEXT NOT NULL,
+                 projection_json TEXT NOT NULL{projection_checksum_column},
                  PRIMARY KEY(gsi_pk, gsi_sk, base_pk, base_sk)
              );
              CREATE INDEX {base_index_sql} ON {index_sql}(base_pk, base_sk);"
@@ -560,6 +716,7 @@ fn add_index_entries(
     base_key: &EncodedKey,
     item: &AttributeMap,
     crypto: &PayloadCrypto,
+    row_checksums: RowChecksumMode,
 ) -> Result<(), ProtocolError> {
     for index in definition.secondary_indexes() {
         let Some(index_key) = index_key_from_item(&index.key_schema, item)? else {
@@ -575,22 +732,42 @@ fn add_index_entries(
             base_key,
             &projection,
         )?;
+        let projection_checksum = checksum_value(row_checksums, &projection_json);
         let index_sql = quote_ident(&index_table_name(&definition.name, &index.name));
-        conn.execute(
-            &format!(
-                "INSERT OR REPLACE INTO {index_sql}
-                 (gsi_pk, gsi_sk, base_pk, base_sk, projection_json)
-                 VALUES(?1, ?2, ?3, ?4, ?5)"
-            ),
-            params![
-                &encoded_index_key.partition,
-                &encoded_index_key.sort,
-                &base_key.partition,
-                &base_key.sort,
-                projection_json
-            ],
-        )
-        .map_err(sqlite_error)?;
+        if let Some(projection_checksum) = projection_checksum {
+            conn.execute(
+                &format!(
+                    "INSERT OR REPLACE INTO {index_sql}
+                     (gsi_pk, gsi_sk, base_pk, base_sk, projection_json, projection_crc32c)
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6)"
+                ),
+                params![
+                    &encoded_index_key.partition,
+                    &encoded_index_key.sort,
+                    &base_key.partition,
+                    &base_key.sort,
+                    projection_json,
+                    projection_checksum
+                ],
+            )
+            .map_err(sqlite_error)?;
+        } else {
+            conn.execute(
+                &format!(
+                    "INSERT OR REPLACE INTO {index_sql}
+                     (gsi_pk, gsi_sk, base_pk, base_sk, projection_json)
+                     VALUES(?1, ?2, ?3, ?4, ?5)"
+                ),
+                params![
+                    &encoded_index_key.partition,
+                    &encoded_index_key.sort,
+                    &base_key.partition,
+                    &base_key.sort,
+                    projection_json
+                ],
+            )
+            .map_err(sqlite_error)?;
+        }
     }
     Ok(())
 }
@@ -615,15 +792,20 @@ fn read_base_rows(
     conn: &Connection,
     definition: &TableDefinition,
     crypto: &PayloadCrypto,
+    row_checksums: RowChecksumMode,
 ) -> Result<Vec<StoredRow>, ProtocolError> {
     let table_sql = quote_ident(&item_table_name(&definition.name));
+    let select = base_payload_select(row_checksums);
     let mut stmt = conn
-        .prepare(&format!("SELECT pk, sk, item_json FROM {table_sql}"))
+        .prepare(&format!("SELECT {select} FROM {table_sql}"))
         .map_err(sqlite_error)?;
-    let rows = stmt.query_map([], read_payload_row).map_err(sqlite_error)?;
+    let rows = stmt
+        .query_map([], |row| read_payload_row(row, row_checksums))
+        .map_err(sqlite_error)?;
     let mut values = Vec::new();
     for row in rows {
         let row = row.map_err(sqlite_error)?;
+        verify_payload_checksum(row_checksums, "item_json", &row.payload, row.crc32c)?;
         let item = decode_item_payload(crypto, &definition.name, &row.encoded_key, &row.payload)?;
         let base_key = key_from_item(&definition.key_schema, &item)?;
         values.push(StoredRow {
@@ -641,19 +823,22 @@ fn read_base_partition_rows(
     definition: &TableDefinition,
     partition: &[u8],
     crypto: &PayloadCrypto,
+    row_checksums: RowChecksumMode,
 ) -> Result<Vec<StoredRow>, ProtocolError> {
     let table_sql = quote_ident(&item_table_name(&definition.name));
+    let select = base_payload_select(row_checksums);
     let mut stmt = conn
-        .prepare(&format!(
-            "SELECT pk, sk, item_json FROM {table_sql} WHERE pk = ?1"
-        ))
+        .prepare(&format!("SELECT {select} FROM {table_sql} WHERE pk = ?1"))
         .map_err(sqlite_error)?;
     let rows = stmt
-        .query_map(params![partition], read_payload_row)
+        .query_map(params![partition], |row| {
+            read_payload_row(row, row_checksums)
+        })
         .map_err(sqlite_error)?;
     let mut values = Vec::new();
     for row in rows {
         let row = row.map_err(sqlite_error)?;
+        verify_payload_checksum(row_checksums, "item_json", &row.payload, row.crc32c)?;
         let item = decode_item_payload(crypto, &definition.name, &row.encoded_key, &row.payload)?;
         let base_key = key_from_item(&definition.key_schema, &item)?;
         values.push(StoredRow {
@@ -671,20 +856,20 @@ fn read_index_rows(
     definition: &TableDefinition,
     index_name: &str,
     crypto: &PayloadCrypto,
+    row_checksums: RowChecksumMode,
 ) -> Result<Vec<StoredRow>, ProtocolError> {
     let index = definition
         .secondary_index(index_name)
         .ok_or_else(|| unknown_index(index_name))?;
     let index_sql = quote_ident(&index_table_name(&definition.name, index_name));
+    let select = index_payload_select(row_checksums);
     let mut stmt = conn
-        .prepare(&format!(
-            "SELECT gsi_pk, gsi_sk, base_pk, base_sk, projection_json FROM {index_sql}"
-        ))
+        .prepare(&format!("SELECT {select} FROM {index_sql}"))
         .map_err(sqlite_error)?;
     let rows = stmt
-        .query_map([], read_index_payload_row)
+        .query_map([], |row| read_index_payload_row(row, row_checksums))
         .map_err(sqlite_error)?;
-    index_rows_from_json(definition, index, rows, crypto)
+    index_rows_from_json(definition, index, rows, crypto, row_checksums)
 }
 
 fn read_index_partition_rows(
@@ -693,20 +878,24 @@ fn read_index_partition_rows(
     index_name: &str,
     partition: &[u8],
     crypto: &PayloadCrypto,
+    row_checksums: RowChecksumMode,
 ) -> Result<Vec<StoredRow>, ProtocolError> {
     let index = definition
         .secondary_index(index_name)
         .ok_or_else(|| unknown_index(index_name))?;
     let index_sql = quote_ident(&index_table_name(&definition.name, index_name));
+    let select = index_payload_select(row_checksums);
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT gsi_pk, gsi_sk, base_pk, base_sk, projection_json FROM {index_sql} WHERE gsi_pk = ?1"
+            "SELECT {select} FROM {index_sql} WHERE gsi_pk = ?1"
         ))
         .map_err(sqlite_error)?;
     let rows = stmt
-        .query_map(params![partition], read_index_payload_row)
+        .query_map(params![partition], |row| {
+            read_index_payload_row(row, row_checksums)
+        })
         .map_err(sqlite_error)?;
-    index_rows_from_json(definition, index, rows, crypto)
+    index_rows_from_json(definition, index, rows, crypto, row_checksums)
 }
 
 fn index_rows_from_json(
@@ -714,10 +903,12 @@ fn index_rows_from_json(
     index: &SecondaryIndexDefinition,
     rows: impl Iterator<Item = rusqlite::Result<IndexPayloadRow>>,
     crypto: &PayloadCrypto,
+    row_checksums: RowChecksumMode,
 ) -> Result<Vec<StoredRow>, ProtocolError> {
     let mut values = Vec::new();
     for row in rows {
         let row = row.map_err(sqlite_error)?;
+        verify_payload_checksum(row_checksums, "projection_json", &row.payload, row.crc32c)?;
         let item = decode_index_payload(
             crypto,
             &definition.name,
@@ -789,6 +980,7 @@ struct StoredRow {
 struct PayloadRow {
     encoded_key: EncodedKey,
     payload: String,
+    crc32c: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -796,6 +988,7 @@ struct IndexPayloadRow {
     index_key: EncodedKey,
     base_key: EncodedKey,
     payload: String,
+    crc32c: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1089,6 +1282,49 @@ fn decode_index_payload(
     serde_json::from_slice(&plaintext).map_err(serde_error)
 }
 
+fn base_payload_select(row_checksums: RowChecksumMode) -> &'static str {
+    match row_checksums {
+        RowChecksumMode::Disabled => "pk, sk, item_json",
+        RowChecksumMode::Crc32c => "pk, sk, item_json, item_crc32c",
+    }
+}
+
+fn index_payload_select(row_checksums: RowChecksumMode) -> &'static str {
+    match row_checksums {
+        RowChecksumMode::Disabled => "gsi_pk, gsi_sk, base_pk, base_sk, projection_json",
+        RowChecksumMode::Crc32c => {
+            "gsi_pk, gsi_sk, base_pk, base_sk, projection_json, projection_crc32c"
+        }
+    }
+}
+
+fn checksum_value(row_checksums: RowChecksumMode, value: &str) -> Option<i64> {
+    match row_checksums {
+        RowChecksumMode::Disabled => None,
+        RowChecksumMode::Crc32c => Some(i64::from(crc32c(value.as_bytes()))),
+    }
+}
+
+fn verify_payload_checksum(
+    row_checksums: RowChecksumMode,
+    column_name: &str,
+    value: &str,
+    stored: Option<i64>,
+) -> Result<(), ProtocolError> {
+    match (row_checksums, stored) {
+        (RowChecksumMode::Disabled, _) => Ok(()),
+        (RowChecksumMode::Crc32c, Some(stored)) => {
+            let actual = i64::from(crc32c(value.as_bytes()));
+            if actual == stored {
+                Ok(())
+            } else {
+                Err(row_checksum_mismatch(column_name))
+            }
+        }
+        (RowChecksumMode::Crc32c, None) => Err(row_checksum_mismatch(column_name)),
+    }
+}
+
 fn item_payload_aad(table_name: &str, key: &EncodedKey) -> Vec<u8> {
     let mut aad = b"rustdb:v1:sqlite:item".to_vec();
     push_aad_component(&mut aad, table_name.as_bytes());
@@ -1118,17 +1354,27 @@ fn push_aad_component(aad: &mut Vec<u8>, value: &[u8]) {
     aad.extend_from_slice(value);
 }
 
-fn read_payload_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PayloadRow> {
+fn read_payload_row(
+    row: &rusqlite::Row<'_>,
+    row_checksums: RowChecksumMode,
+) -> rusqlite::Result<PayloadRow> {
     Ok(PayloadRow {
         encoded_key: EncodedKey {
             partition: row.get(0)?,
             sort: row.get(1)?,
         },
         payload: row.get(2)?,
+        crc32c: match row_checksums {
+            RowChecksumMode::Disabled => None,
+            RowChecksumMode::Crc32c => Some(row.get(3)?),
+        },
     })
 }
 
-fn read_index_payload_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<IndexPayloadRow> {
+fn read_index_payload_row(
+    row: &rusqlite::Row<'_>,
+    row_checksums: RowChecksumMode,
+) -> rusqlite::Result<IndexPayloadRow> {
     Ok(IndexPayloadRow {
         index_key: EncodedKey {
             partition: row.get(0)?,
@@ -1139,6 +1385,10 @@ fn read_index_payload_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<IndexPayl
             sort: row.get(3)?,
         },
         payload: row.get(4)?,
+        crc32c: match row_checksums {
+            RowChecksumMode::Disabled => None,
+            RowChecksumMode::Crc32c => Some(row.get(5)?),
+        },
     })
 }
 
@@ -1176,6 +1426,13 @@ fn invalid_key_type() -> ProtocolError {
     ProtocolError::new(
         ErrorKind::ValidationException,
         "Key attributes must use S, N, or B AttributeValue types",
+    )
+}
+
+fn row_checksum_mismatch(column_name: &str) -> ProtocolError {
+    ProtocolError::new(
+        ErrorKind::InternalServerError,
+        format!("SQLite row checksum mismatch for {column_name}"),
     )
 }
 
@@ -1338,6 +1595,119 @@ mod tests {
     }
 
     #[test]
+    fn row_checksums_detect_base_row_corruption() {
+        let path = temp_path("checksum-base");
+        let options = SqliteStorageOptions::new().with_row_checksums(RowChecksumMode::Crc32c);
+        {
+            let mut storage = SqliteStorage::open_with_options(&path, options.clone()).unwrap();
+            storage.create_table(table("Users")).unwrap();
+            storage
+                .put_item(
+                    "Users",
+                    Key::new(AttributeValue::S("user#1".to_string()), None),
+                    item("user#1", "Ada"),
+                )
+                .unwrap();
+            assert!(
+                storage
+                    .get_item(
+                        "Users",
+                        &Key::new(AttributeValue::S("user#1".to_string()), None)
+                    )
+                    .unwrap()
+                    .output
+                    .is_some()
+            );
+        }
+
+        let conn = Connection::open(&path).unwrap();
+        let table_sql = quote_ident(&item_table_name("Users"));
+        conn.execute(
+            &format!("UPDATE {table_sql} SET item_json = ?1"),
+            params!["{\"corrupted\":true}"],
+        )
+        .unwrap();
+        drop(conn);
+
+        let storage = SqliteStorage::open_with_options(&path, options).unwrap();
+        let error = storage
+            .get_item(
+                "Users",
+                &Key::new(AttributeValue::S("user#1".to_string()), None),
+            )
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InternalServerError);
+        assert!(error.message.contains("row checksum mismatch"));
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn row_checksums_detect_index_projection_corruption() {
+        let path = temp_path("checksum-index");
+        let options = SqliteStorageOptions::new().with_row_checksums(RowChecksumMode::Crc32c);
+        {
+            let mut storage = SqliteStorage::open_with_options(&path, options.clone()).unwrap();
+            storage.create_table(table_with_gsi("Users")).unwrap();
+            storage
+                .put_item(
+                    "Users",
+                    Key::new(AttributeValue::S("user#1".to_string()), None),
+                    item_with_email("user#1", "Ada", "ada@example.test"),
+                )
+                .unwrap();
+            assert_eq!(
+                storage
+                    .scan("Users", Some("ByEmail"), None, None)
+                    .unwrap()
+                    .output
+                    .items
+                    .len(),
+                1
+            );
+        }
+
+        let conn = Connection::open(&path).unwrap();
+        let index_sql = quote_ident(&index_table_name("Users", "ByEmail"));
+        conn.execute(
+            &format!("UPDATE {index_sql} SET projection_json = ?1"),
+            params!["{\"corrupted\":true}"],
+        )
+        .unwrap();
+        drop(conn);
+
+        let storage = SqliteStorage::open_with_options(&path, options).unwrap();
+        let error = storage
+            .scan("Users", Some("ByEmail"), None, None)
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InternalServerError);
+        assert!(error.message.contains("row checksum mismatch"));
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn row_checksums_cannot_be_enabled_for_existing_tables() {
+        let path = temp_path("checksum-existing");
+        {
+            let mut storage = SqliteStorage::open(&path).unwrap();
+            storage.create_table(table("Users")).unwrap();
+        }
+
+        let error = match SqliteStorage::open_with_options(
+            &path,
+            SqliteStorageOptions::new().with_row_checksums(RowChecksumMode::Crc32c),
+        ) {
+            Ok(_) => panic!("row checksums should not enable on existing tables"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind, ErrorKind::ValidationException);
+        assert!(error.message.contains("Cannot enable SQLite row checksums"));
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn reset_removes_tables_and_snapshot_preserves_state() {
         let source = temp_path("source");
         let snapshot = temp_path("snapshot");
@@ -1398,10 +1768,36 @@ mod tests {
         )
     }
 
+    fn table_with_gsi(name: &str) -> TableDefinition {
+        let mut definition = table(name);
+        definition.global_secondary_indexes = vec![SecondaryIndexDefinition {
+            name: "ByEmail".to_string(),
+            kind: rustdb_protocol::IndexKind::Global,
+            key_schema: KeySchema {
+                partition_key: "email".to_string(),
+                partition_key_type: rustdb_protocol::KeyType::S,
+                sort_key: None,
+                sort_key_type: None,
+            },
+            projection: rustdb_protocol::IndexProjection::All,
+        }];
+        definition
+    }
+
     fn item(pk: &str, name: &str) -> AttributeMap {
         [
             ("pk".to_string(), AttributeValue::S(pk.to_string())),
             ("name".to_string(), AttributeValue::S(name.to_string())),
+        ]
+        .into_iter()
+        .collect()
+    }
+
+    fn item_with_email(pk: &str, name: &str, email: &str) -> AttributeMap {
+        [
+            ("pk".to_string(), AttributeValue::S(pk.to_string())),
+            ("name".to_string(), AttributeValue::S(name.to_string())),
+            ("email".to_string(), AttributeValue::S(email.to_string())),
         ]
         .into_iter()
         .collect()

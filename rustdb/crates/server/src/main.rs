@@ -12,7 +12,7 @@ use rustdb_observability::{
 };
 use rustdb_storage::ObservedStorage;
 use rustdb_storage_memory::MemoryStorage;
-use rustdb_storage_sqlite::SqliteStorage;
+use rustdb_storage_sqlite::{RowChecksumMode, SqliteStorage, SqliteStorageOptions};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
@@ -65,6 +65,9 @@ async fn serve_command(cli: Cli) -> Result<(), Box<dyn Error>> {
     if cli.encryption_key_file.is_some() && cli.db_path.is_none() {
         return Err("--encryption-key-file requires --db-path".into());
     }
+    if cli.row_checksums != RowChecksumMode::Disabled && cli.db_path.is_none() {
+        return Err("--sqlite-row-checksums requires --db-path".into());
+    }
 
     let addr = local_addr(&cli.host, cli.port)?;
     let listener = TcpListener::bind(addr).await?;
@@ -72,6 +75,7 @@ async fn serve_command(cli: Cli) -> Result<(), Box<dyn Error>> {
     let observability = ObservabilityHandle::new(cli.observability_config())?;
     let encryption = load_payload_crypto(cli.encryption_key_file.as_deref())?;
     let encryption_label = encryption.algorithm_name().unwrap_or("none").to_string();
+    let row_checksum_label = row_checksum_name(cli.row_checksums);
 
     if let Some(db_path) = cli.db_path.as_deref() {
         let config = http_config(&cli, &observability, actual_addr, "sqlite");
@@ -83,6 +87,7 @@ async fn serve_command(cli: Cli) -> Result<(), Box<dyn Error>> {
             cli.admin_api,
             Some(db_path),
             &encryption_label,
+            row_checksum_label,
         );
         println!(
             "{}",
@@ -92,13 +97,15 @@ async fn serve_command(cli: Cli) -> Result<(), Box<dyn Error>> {
                 cli.compat,
                 Some(db_path),
                 &encryption_label,
+                row_checksum_label,
             )
         );
-        let storage = if encryption.is_encrypted() {
-            SqliteStorage::open_encrypted(db_path, encryption)?
-        } else {
-            SqliteStorage::open(db_path)?
-        };
+        let storage = SqliteStorage::open_with_options(
+            db_path,
+            SqliteStorageOptions::new()
+                .with_crypto(encryption)
+                .with_row_checksums(cli.row_checksums),
+        )?;
         let storage = ObservedStorage::new(storage, "sqlite", observability);
         let engine = Engine::new(storage);
         tracing::info!(
@@ -106,6 +113,7 @@ async fn serve_command(cli: Cli) -> Result<(), Box<dyn Error>> {
             compat = ?cli.compat,
             db_path,
             encryption = %encryption_label,
+            row_checksums = %row_checksum_label,
             "rustdb-server listening with sqlite storage"
         );
         serve_serial(listener, engine, config).await?;
@@ -119,10 +127,18 @@ async fn serve_command(cli: Cli) -> Result<(), Box<dyn Error>> {
             cli.admin_api,
             None,
             &encryption_label,
+            row_checksum_label,
         );
         println!(
             "{}",
-            startup_banner(actual_addr, "memory", cli.compat, None, &encryption_label)
+            startup_banner(
+                actual_addr,
+                "memory",
+                cli.compat,
+                None,
+                &encryption_label,
+                row_checksum_label,
+            )
         );
         let storage = ObservedStorage::new(MemoryStorage::new(), "memory", observability);
         let engine = Engine::new(storage);
@@ -160,6 +176,7 @@ struct Cli {
     compat: CompatMode,
     db_path: Option<String>,
     encryption_key_file: Option<String>,
+    row_checksums: RowChecksumMode,
     log_level: LogLevel,
     log_format: LogFormat,
     log_file: Option<String>,
@@ -283,6 +300,17 @@ impl Cli {
                         format!("--encryption-key-file requires a value\n{}", help_text())
                     })?);
                 }
+                "--sqlite-row-checksums" => {
+                    let value = args.next().ok_or_else(|| {
+                        format!("--sqlite-row-checksums requires a value\n{}", help_text())
+                    })?;
+                    cli.row_checksums = parse_row_checksum_mode(&value).ok_or_else(|| {
+                        format!(
+                            "Invalid --sqlite-row-checksums value {value:?}\n{}",
+                            help_text()
+                        )
+                    })?;
+                }
                 "--log-level" => {
                     let value = args
                         .next()
@@ -342,6 +370,7 @@ impl Default for Cli {
             compat: CompatMode::AwsSdk,
             db_path: None,
             encryption_key_file: None,
+            row_checksums: RowChecksumMode::Disabled,
             log_level: LogLevel::Info,
             log_format: LogFormat::Text,
             log_file: None,
@@ -388,6 +417,14 @@ fn parse_observability_mode(value: &str) -> Option<ObservabilityMode> {
     }
 }
 
+fn parse_row_checksum_mode(value: &str) -> Option<RowChecksumMode> {
+    match value {
+        "off" | "none" | "disabled" => Some(RowChecksumMode::Disabled),
+        "crc32c" => Some(RowChecksumMode::Crc32c),
+        _ => None,
+    }
+}
+
 fn emit_server_started(
     observability: &ObservabilityHandle,
     actual_addr: std::net::SocketAddr,
@@ -396,6 +433,7 @@ fn emit_server_started(
     admin_api: bool,
     db_path: Option<&str>,
     encryption: &str,
+    row_checksums: &str,
 ) {
     let mut event = RustDbEvent::new(EventKind::ServerStarted, EventLevel::Info)
         .operation("ServerStarted")
@@ -404,7 +442,8 @@ fn emit_server_started(
         .detail("address", format!("http://{actual_addr}"))
         .detail("compat", compat_name(compat))
         .detail("admin_api", admin_api)
-        .detail("encryption", encryption);
+        .detail("encryption", encryption)
+        .detail("row_checksums", row_checksums);
     if let Some(db_path) = db_path {
         event = event.detail("db_path", db_path);
     }
@@ -430,6 +469,7 @@ Website:    {WEBSITE_URL}
 Usage:
   rustdb-server [serve] [--host 127.0.0.1] [--port 8002] [--compat aws-sdk|fast-tests] [--db-path data.sqlite]
                   [--encryption-key-file rustdb.key]
+                  [--sqlite-row-checksums off|crc32c]
                   [--log-level info] [--log-format text] [--log-file events.jsonl]
                   [--observability basic] [--event-buffer 10000] [--admin-api]
   rustdb-server --help
@@ -447,6 +487,8 @@ Options:
   --db-path   Use persistent SQLite storage instead of memory
   --encryption-key-file
               Use local SQLite payload encryption with a RustDB key file
+  --sqlite-row-checksums
+              Verify SQLite row payload integrity: off or crc32c; default off
   --log-level      trace, debug, info, warn, or error; default info
   --log-format     text or json; default text
   --log-file       Write structured RustDB events as JSONL
@@ -464,6 +506,7 @@ fn startup_banner(
     compat: CompatMode,
     db_path: Option<&str>,
     encryption: &str,
+    row_checksums: &str,
 ) -> String {
     let db_path = db_path
         .map(|path| format!("\nDatabase:   {path}"))
@@ -479,11 +522,19 @@ Website:    {WEBSITE_URL}
 Listening:  http://{actual_addr}
 Storage:    {storage}{db_path}
 Encryption: {encryption}
+Checksums:  {row_checksums}
 Compat:     {}
 ",
         env!("CARGO_PKG_VERSION"),
         compat_name(compat),
     )
+}
+
+fn row_checksum_name(row_checksums: RowChecksumMode) -> &'static str {
+    match row_checksums {
+        RowChecksumMode::Disabled => "none",
+        RowChecksumMode::Crc32c => "crc32c",
+    }
 }
 
 fn load_payload_crypto(path: Option<&str>) -> Result<PayloadCrypto, Box<dyn Error>> {
@@ -521,6 +572,8 @@ mod tests {
             "data.sqlite".to_string(),
             "--encryption-key-file".to_string(),
             "rustdb.key".to_string(),
+            "--sqlite-row-checksums".to_string(),
+            "crc32c".to_string(),
         ])
         .unwrap();
 
@@ -532,6 +585,7 @@ mod tests {
                 compat: CompatMode::FastTests,
                 db_path: Some("data.sqlite".to_string()),
                 encryption_key_file: Some("rustdb.key".to_string()),
+                row_checksums: RowChecksumMode::Crc32c,
                 log_level: LogLevel::Info,
                 log_format: LogFormat::Text,
                 log_file: None,
@@ -552,6 +606,7 @@ mod tests {
                 compat: CompatMode::AwsSdk,
                 db_path: None,
                 encryption_key_file: None,
+                row_checksums: RowChecksumMode::Disabled,
                 log_level: LogLevel::Info,
                 log_format: LogFormat::Text,
                 log_file: None,
@@ -587,6 +642,7 @@ mod tests {
         assert!(help.contains(WEBSITE_URL));
         assert!(help.contains("rustdb-server --version"));
         assert!(help.contains("--encryption-key-file"));
+        assert!(help.contains("--sqlite-row-checksums"));
         assert!(help.contains("--admin-api"));
         assert!(help.contains("--observability"));
 
@@ -607,6 +663,7 @@ mod tests {
             CompatMode::AwsSdk,
             Some("data.sqlite"),
             "AES-256-GCM",
+            "crc32c",
         );
 
         assert!(banner.contains(BANNER_ART));
@@ -620,6 +677,7 @@ mod tests {
         assert!(banner.contains("Storage:    sqlite"));
         assert!(banner.contains("Database:   data.sqlite"));
         assert!(banner.contains("Encryption: AES-256-GCM"));
+        assert!(banner.contains("Checksums:  crc32c"));
         assert!(banner.contains("Compat:     aws-sdk"));
     }
 

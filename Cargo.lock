@@ -776,6 +776,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustdb-checksum"
+version = "2.0.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "rustdb-crypto"
 version = "2.0.0"
 dependencies = [
@@ -870,6 +877,7 @@ name = "rustdb-storage-sqlite"
 version = "2.0.0"
 dependencies = [
  "rusqlite",
+ "rustdb-checksum",
  "rustdb-crypto",
  "rustdb-protocol",
  "rustdb-storage",
