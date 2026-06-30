@@ -141,10 +141,11 @@ impl SqliteStorage {
         {
             std::fs::create_dir_all(parent).map_err(io_error)?;
         }
-        let path = path.to_string_lossy();
+        let path_param = path.to_string_lossy();
         self.conn
-            .execute("VACUUM main INTO ?1", params![path.as_ref()])
+            .execute("VACUUM main INTO ?1", params![path_param.as_ref()])
             .map_err(sqlite_error)?;
+        write_snapshot_manifest(path)?;
         Ok(())
     }
 
@@ -156,6 +157,7 @@ impl SqliteStorage {
             )
         })?;
         let snapshot_path = path.as_ref();
+        validate_snapshot_manifest(snapshot_path)?;
         let placeholder = Connection::open_in_memory().map_err(sqlite_error)?;
         let old = std::mem::replace(&mut self.conn, placeholder);
         drop(old);
@@ -1282,6 +1284,57 @@ fn decode_index_payload(
     serde_json::from_slice(&plaintext).map_err(serde_error)
 }
 
+fn write_snapshot_manifest(path: &Path) -> Result<(), ProtocolError> {
+    let bytes = std::fs::read(path).map_err(io_error)?;
+    let manifest = serde_json::json!({
+        "format": "rustdb-snapshot-v1",
+        "crc32c": format!("{:08x}", crc32c(&bytes)),
+        "size_bytes": bytes.len() as u64,
+    });
+    let manifest = serde_json::to_string_pretty(&manifest).map_err(serde_error)?;
+    std::fs::write(snapshot_manifest_path(path), format!("{manifest}\n")).map_err(io_error)
+}
+
+fn validate_snapshot_manifest(path: &Path) -> Result<(), ProtocolError> {
+    let manifest_path = snapshot_manifest_path(path);
+    if !manifest_path.exists() {
+        return Ok(());
+    }
+
+    let manifest = std::fs::read_to_string(&manifest_path).map_err(io_error)?;
+    let manifest: serde_json::Value = serde_json::from_str(&manifest).map_err(serde_error)?;
+    let format = manifest
+        .get("format")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| invalid_snapshot_manifest("missing format"))?;
+    if format != "rustdb-snapshot-v1" {
+        return Err(invalid_snapshot_manifest("unsupported format"));
+    }
+    let expected_crc32c = manifest
+        .get("crc32c")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| invalid_snapshot_manifest("missing crc32c"))?;
+    let expected_size = manifest
+        .get("size_bytes")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| invalid_snapshot_manifest("missing size_bytes"))?;
+
+    let bytes = std::fs::read(path).map_err(io_error)?;
+    let actual_size = bytes.len() as u64;
+    let actual_crc32c = format!("{:08x}", crc32c(&bytes));
+    if actual_size != expected_size || actual_crc32c != expected_crc32c {
+        return Err(ProtocolError::new(
+            ErrorKind::InternalServerError,
+            "Snapshot checksum mismatch",
+        ));
+    }
+    Ok(())
+}
+
+fn snapshot_manifest_path(path: &Path) -> PathBuf {
+    path.with_extension("json")
+}
+
 fn base_payload_select(row_checksums: RowChecksumMode) -> &'static str {
     match row_checksums {
         RowChecksumMode::Disabled => "pk, sk, item_json",
@@ -1436,6 +1489,13 @@ fn row_checksum_mismatch(column_name: &str) -> ProtocolError {
     )
 }
 
+fn invalid_snapshot_manifest(reason: &str) -> ProtocolError {
+    ProtocolError::new(
+        ErrorKind::InternalServerError,
+        format!("Invalid RustDB snapshot manifest: {reason}"),
+    )
+}
+
 fn sqlite_error(error: rusqlite::Error) -> ProtocolError {
     ProtocolError::new(
         ErrorKind::InternalServerError,
@@ -1473,6 +1533,7 @@ fn io_error(error: std::io::Error) -> ProtocolError {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use rustdb_crypto::{EncryptionAlgorithm, LocalEncryptionKey, PayloadCrypto};
@@ -1722,6 +1783,7 @@ mod tests {
             .unwrap();
 
         storage.snapshot_to_path(&snapshot).unwrap();
+        assert!(snapshot_manifest_path(&snapshot).exists());
         let snapshot_storage = SqliteStorage::open(&snapshot).unwrap();
         assert!(snapshot_storage.table_metadata("Users").is_ok());
         assert!(
@@ -1752,8 +1814,74 @@ mod tests {
                 .is_some()
         );
 
-        let _ = std::fs::remove_file(source);
-        let _ = std::fs::remove_file(snapshot);
+        remove_file_and_manifest(source);
+        remove_file_and_manifest(snapshot);
+    }
+
+    #[test]
+    fn snapshot_manifest_records_size_and_crc32c() {
+        let source = temp_path("manifest-source");
+        let snapshot = temp_path("manifest-snapshot");
+        let mut storage = SqliteStorage::open(&source).unwrap();
+        storage.create_table(table("Users")).unwrap();
+        storage
+            .put_item(
+                "Users",
+                Key::new(AttributeValue::S("user#1".to_string()), None),
+                item("user#1", "Ada"),
+            )
+            .unwrap();
+
+        storage.snapshot_to_path(&snapshot).unwrap();
+
+        let bytes = std::fs::read(&snapshot).unwrap();
+        let manifest_path = snapshot_manifest_path(&snapshot);
+        let manifest = std::fs::read_to_string(manifest_path).unwrap();
+        let manifest: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+        assert_eq!(manifest["format"], "rustdb-snapshot-v1");
+        assert_eq!(
+            manifest["crc32c"],
+            format!("{:08x}", rustdb_checksum::crc32c(&bytes))
+        );
+        assert_eq!(manifest["size_bytes"], bytes.len() as u64);
+
+        remove_file_and_manifest(source);
+        remove_file_and_manifest(snapshot);
+    }
+
+    #[test]
+    fn restore_rejects_snapshot_checksum_mismatch() {
+        let source = temp_path("manifest-corrupt-source");
+        let snapshot = temp_path("manifest-corrupt-snapshot");
+        let target = temp_path("manifest-corrupt-target");
+
+        let mut source_storage = SqliteStorage::open(&source).unwrap();
+        source_storage.create_table(table("Users")).unwrap();
+        source_storage
+            .put_item(
+                "Users",
+                Key::new(AttributeValue::S("user#1".to_string()), None),
+                item("user#1", "Ada"),
+            )
+            .unwrap();
+        source_storage.snapshot_to_path(&snapshot).unwrap();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&snapshot)
+            .unwrap()
+            .write_all(b"corrupt")
+            .unwrap();
+
+        let mut target_storage = SqliteStorage::open(&target).unwrap();
+        target_storage.create_table(table("Target")).unwrap();
+        let error = target_storage.restore_from_path(&snapshot).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InternalServerError);
+        assert!(error.message.contains("Snapshot checksum mismatch"));
+        assert!(target_storage.table_metadata("Target").is_ok());
+
+        remove_file_and_manifest(source);
+        remove_file_and_manifest(snapshot);
+        remove_file_and_manifest(target);
     }
 
     fn table(name: &str) -> TableDefinition {
@@ -1809,6 +1937,11 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir().join(format!("rustdb-{name}-{}-{id}.sqlite", std::process::id()))
+    }
+
+    fn remove_file_and_manifest(path: std::path::PathBuf) {
+        let _ = std::fs::remove_file(snapshot_manifest_path(&path));
+        let _ = std::fs::remove_file(path);
     }
 
     fn crypto(algorithm: EncryptionAlgorithm, byte: u8) -> PayloadCrypto {
