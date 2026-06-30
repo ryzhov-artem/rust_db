@@ -1,8 +1,20 @@
+use std::sync::OnceLock;
+
+pub const CHECKSUM_BACKEND_ENV: &str = "RUSTDB_CHECKSUM_BACKEND";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChecksumBackend {
     Scalar,
     Aarch64Crc,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackendOverride {
+    Auto,
+    Scalar,
+}
+
+static BACKEND: OnceLock<ChecksumBackend> = OnceLock::new();
 
 unsafe extern "C" {
     fn rustdb_crc32c_scalar(seed: u32, data: *const u8, len: usize) -> u32;
@@ -31,6 +43,17 @@ pub fn crc32c_with_seed(seed: u32, bytes: &[u8]) -> u32 {
 }
 
 pub fn backend() -> ChecksumBackend {
+    *BACKEND.get_or_init(resolve_backend)
+}
+
+fn resolve_backend() -> ChecksumBackend {
+    if backend_override() == BackendOverride::Scalar {
+        return ChecksumBackend::Scalar;
+    }
+    detected_backend()
+}
+
+fn detected_backend() -> ChecksumBackend {
     #[cfg(rustdb_checksum_aarch64_crc_c)]
     {
         if std::arch::is_aarch64_feature_detected!("crc") {
@@ -38,6 +61,21 @@ pub fn backend() -> ChecksumBackend {
         }
     }
     ChecksumBackend::Scalar
+}
+
+fn backend_override() -> BackendOverride {
+    std::env::var(CHECKSUM_BACKEND_ENV)
+        .ok()
+        .and_then(|value| parse_backend_override(&value))
+        .unwrap_or(BackendOverride::Auto)
+}
+
+fn parse_backend_override(value: &str) -> Option<BackendOverride> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => Some(BackendOverride::Auto),
+        "scalar" => Some(BackendOverride::Scalar),
+        _ => None,
+    }
 }
 
 pub fn crc32c_scalar_reference(bytes: &[u8]) -> u32 {
@@ -76,5 +114,16 @@ mod tests {
         ] {
             assert_eq!(crc32c(input), crc32c_scalar_reference(input));
         }
+    }
+
+    #[test]
+    fn backend_override_parser_accepts_supported_values() {
+        assert_eq!(parse_backend_override("auto"), Some(BackendOverride::Auto));
+        assert_eq!(parse_backend_override("AUTO"), Some(BackendOverride::Auto));
+        assert_eq!(
+            parse_backend_override(" scalar "),
+            Some(BackendOverride::Scalar)
+        );
+        assert_eq!(parse_backend_override("hardware"), None);
     }
 }

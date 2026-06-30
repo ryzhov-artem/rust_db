@@ -7,8 +7,11 @@ fn bench_crc32c(c: &mut Criterion) {
     for &size in SIZES {
         let data = test_data(size);
         group.throughput(Throughput::Bytes(size as u64));
-        group.bench_with_input(BenchmarkId::from_parameter(size), &data, |bench, data| {
+        group.bench_with_input(BenchmarkId::new("auto", size), &data, |bench, data| {
             bench.iter(|| rustdb_checksum::crc32c(black_box(data)));
+        });
+        group.bench_with_input(BenchmarkId::new("scalar", size), &data, |bench, data| {
+            bench.iter(|| rustdb_checksum::crc32c_scalar_reference(black_box(data)));
         });
     }
     group.finish();
