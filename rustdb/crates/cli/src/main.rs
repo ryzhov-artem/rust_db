@@ -1,9 +1,10 @@
 use std::error::Error;
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -26,6 +27,20 @@ enum Command {
         #[arg(long, default_value_t = 100)]
         limit: usize,
     },
+    Sqlite {
+        #[command(subcommand)]
+        command: SqliteCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SqliteCommand {
+    EnableRowChecksums {
+        #[arg(long)]
+        db_path: PathBuf,
+        #[arg(long)]
+        backup: PathBuf,
+    },
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -37,6 +52,20 @@ fn main() -> Result<(), Box<dyn Error>> {
             &cli.endpoint,
             &format!("/_rustdb/admin/events?limit={limit}"),
         )?,
+        Command::Sqlite {
+            command: SqliteCommand::EnableRowChecksums { db_path, backup },
+        } => {
+            let report = rustdb_storage_sqlite::enable_row_checksums(&db_path, &backup)?;
+            json!({
+                "status": "ok",
+                "operation": "sqlite.enable_row_checksums",
+                "db_path": report.db_path,
+                "backup_path": report.backup_path,
+                "tables": report.tables,
+                "base_rows": report.base_rows,
+                "index_rows": report.index_rows,
+            })
+        }
     };
     println!("{}", serde_json::to_string_pretty(&value)?);
     Ok(())
@@ -115,5 +144,28 @@ mod tests {
     fn rejects_non_http_endpoint() {
         let err = parse_http_endpoint("https://localhost:8002").expect_err("should reject https");
         assert!(err.to_string().contains("http:// endpoints only"));
+    }
+
+    #[test]
+    fn parses_sqlite_enable_row_checksums_command() {
+        let cli = Cli::try_parse_from([
+            "rustdbctl",
+            "sqlite",
+            "enable-row-checksums",
+            "--db-path",
+            "data/rustdb.sqlite",
+            "--backup",
+            "data/rustdb-before-checksums.sqlite",
+        ])
+        .unwrap();
+
+        let Command::Sqlite {
+            command: SqliteCommand::EnableRowChecksums { db_path, backup },
+        } = cli.command
+        else {
+            panic!("expected sqlite enable-row-checksums command");
+        };
+        assert_eq!(db_path, PathBuf::from("data/rustdb.sqlite"));
+        assert_eq!(backup, PathBuf::from("data/rustdb-before-checksums.sqlite"));
     }
 }

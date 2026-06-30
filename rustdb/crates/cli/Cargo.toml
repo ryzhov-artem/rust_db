@@ -11,4 +11,5 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+rustdb-storage-sqlite = { path = "../storage-sqlite" }
 serde_json = "1"

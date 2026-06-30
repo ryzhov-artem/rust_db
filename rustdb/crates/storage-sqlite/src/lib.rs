@@ -27,6 +27,15 @@ pub struct SqliteStorage {
     row_checksums: RowChecksumMode,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowChecksumMigrationReport {
+    pub db_path: PathBuf,
+    pub backup_path: PathBuf,
+    pub tables: usize,
+    pub base_rows: usize,
+    pub index_rows: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowChecksumMode {
     Disabled,
@@ -187,19 +196,79 @@ impl SqliteStorage {
     }
 
     fn table_definitions(&self) -> Result<Vec<TableDefinition>, ProtocolError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT metadata_json FROM _tables ORDER BY table_name")
-            .map_err(sqlite_error)?;
-        let rows = stmt
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(sqlite_error)?;
-        let mut definitions = Vec::new();
-        for row in rows {
-            definitions.push(decode_table_definition(&row.map_err(sqlite_error)?)?);
-        }
-        Ok(definitions)
+        table_definitions_from_connection(&self.conn)
     }
+}
+
+pub fn enable_row_checksums(
+    db_path: impl AsRef<Path>,
+    backup_path: impl AsRef<Path>,
+) -> Result<RowChecksumMigrationReport, ProtocolError> {
+    let db_path = db_path.as_ref();
+    let backup_path = backup_path.as_ref();
+    if !db_path.exists() {
+        return Err(ProtocolError::new(
+            ErrorKind::ValidationException,
+            format!("SQLite database does not exist: {}", db_path.display()),
+        ));
+    }
+    if backup_path.exists() {
+        return Err(ProtocolError::new(
+            ErrorKind::ValidationException,
+            format!("Backup path already exists: {}", backup_path.display()),
+        ));
+    }
+    if let Some(parent) = backup_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent).map_err(io_error)?;
+    }
+    std::fs::copy(db_path, backup_path).map_err(io_error)?;
+
+    let conn = Connection::open(db_path).map_err(sqlite_error)?;
+    initialize_connection(&conn)?;
+    match config_value(&conn, ROW_CHECKSUM_CONFIG_KEY)?.as_deref() {
+        None => {}
+        Some(ROW_CHECKSUM_CRC32C) => {
+            return Err(ProtocolError::new(
+                ErrorKind::ValidationException,
+                "SQLite row checksums are already enabled",
+            ));
+        }
+        Some(value) => {
+            return Err(ProtocolError::new(
+                ErrorKind::ValidationException,
+                format!("Unsupported SQLite row checksum mode: {value}"),
+            ));
+        }
+    }
+
+    let definitions = table_definitions_from_connection(&conn)?;
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(sqlite_error)?;
+    let result = (|| {
+        let mut base_rows = 0;
+        let mut index_rows = 0;
+        for definition in &definitions {
+            base_rows += migrate_base_row_checksums(&conn, definition)?;
+            for index in definition.secondary_indexes() {
+                index_rows += migrate_index_row_checksums(&conn, definition, &index.name)?;
+            }
+        }
+        set_config_value(&conn, ROW_CHECKSUM_CONFIG_KEY, ROW_CHECKSUM_CRC32C)?;
+        verify_migrated_row_checksums(&conn, &definitions)?;
+        Ok((base_rows, index_rows))
+    })();
+    let (base_rows, index_rows) = finish_transaction(&conn, result)?;
+
+    Ok(RowChecksumMigrationReport {
+        db_path: db_path.to_path_buf(),
+        backup_path: backup_path.to_path_buf(),
+        tables: definitions.len(),
+        base_rows,
+        index_rows,
+    })
 }
 
 fn initialize_connection(conn: &Connection) -> Result<(), ProtocolError> {
@@ -223,6 +292,22 @@ fn initialize_connection(conn: &Connection) -> Result<(), ProtocolError> {
     )
     .map_err(sqlite_error)?;
     Ok(())
+}
+
+fn table_definitions_from_connection(
+    conn: &Connection,
+) -> Result<Vec<TableDefinition>, ProtocolError> {
+    let mut stmt = conn
+        .prepare("SELECT metadata_json FROM _tables ORDER BY table_name")
+        .map_err(sqlite_error)?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(sqlite_error)?;
+    let mut definitions = Vec::new();
+    for row in rows {
+        definitions.push(decode_table_definition(&row.map_err(sqlite_error)?)?);
+    }
+    Ok(definitions)
 }
 
 fn validate_encryption_config(
@@ -709,6 +794,156 @@ fn drop_physical_tables(
     let table_sql = quote_ident(&item_table_name(&definition.name));
     conn.execute_batch(&format!("DROP TABLE IF EXISTS {table_sql};"))
         .map_err(sqlite_error)?;
+    Ok(())
+}
+
+fn migrate_base_row_checksums(
+    conn: &Connection,
+    definition: &TableDefinition,
+) -> Result<usize, ProtocolError> {
+    let table_sql = quote_ident(&item_table_name(&definition.name));
+    conn.execute(
+        &format!("ALTER TABLE {table_sql} ADD COLUMN item_crc32c INTEGER"),
+        [],
+    )
+    .map_err(sqlite_error)?;
+
+    let mut stmt = conn
+        .prepare(&format!("SELECT pk, sk, item_json FROM {table_sql}"))
+        .map_err(sqlite_error)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(sqlite_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sqlite_error)?;
+    drop(stmt);
+
+    for (pk, sk, payload) in &rows {
+        conn.execute(
+            &format!("UPDATE {table_sql} SET item_crc32c = ?1 WHERE pk = ?2 AND sk = ?3"),
+            params![i64::from(crc32c(payload.as_bytes())), pk, sk],
+        )
+        .map_err(sqlite_error)?;
+    }
+    Ok(rows.len())
+}
+
+fn migrate_index_row_checksums(
+    conn: &Connection,
+    definition: &TableDefinition,
+    index_name: &str,
+) -> Result<usize, ProtocolError> {
+    let index_sql = quote_ident(&index_table_name(&definition.name, index_name));
+    conn.execute(
+        &format!("ALTER TABLE {index_sql} ADD COLUMN projection_crc32c INTEGER"),
+        [],
+    )
+    .map_err(sqlite_error)?;
+
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT gsi_pk, gsi_sk, base_pk, base_sk, projection_json FROM {index_sql}"
+        ))
+        .map_err(sqlite_error)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+                row.get::<_, Vec<u8>>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })
+        .map_err(sqlite_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sqlite_error)?;
+    drop(stmt);
+
+    for (gsi_pk, gsi_sk, base_pk, base_sk, payload) in &rows {
+        conn.execute(
+            &format!(
+                "UPDATE {index_sql}
+                 SET projection_crc32c = ?1
+                 WHERE gsi_pk = ?2 AND gsi_sk = ?3 AND base_pk = ?4 AND base_sk = ?5"
+            ),
+            params![
+                i64::from(crc32c(payload.as_bytes())),
+                gsi_pk,
+                gsi_sk,
+                base_pk,
+                base_sk
+            ],
+        )
+        .map_err(sqlite_error)?;
+    }
+    Ok(rows.len())
+}
+
+fn verify_migrated_row_checksums(
+    conn: &Connection,
+    definitions: &[TableDefinition],
+) -> Result<(), ProtocolError> {
+    for definition in definitions {
+        verify_base_row_checksums(conn, definition)?;
+        for index in definition.secondary_indexes() {
+            verify_index_row_checksums(conn, definition, &index.name)?;
+        }
+    }
+    Ok(())
+}
+
+fn verify_base_row_checksums(
+    conn: &Connection,
+    definition: &TableDefinition,
+) -> Result<(), ProtocolError> {
+    let table_sql = quote_ident(&item_table_name(&definition.name));
+    let mut stmt = conn
+        .prepare(&format!("SELECT item_json, item_crc32c FROM {table_sql}"))
+        .map_err(sqlite_error)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?))
+        })
+        .map_err(sqlite_error)?;
+    for row in rows {
+        let (payload, checksum) = row.map_err(sqlite_error)?;
+        verify_payload_checksum(RowChecksumMode::Crc32c, "item_json", &payload, checksum)?;
+    }
+    Ok(())
+}
+
+fn verify_index_row_checksums(
+    conn: &Connection,
+    definition: &TableDefinition,
+    index_name: &str,
+) -> Result<(), ProtocolError> {
+    let index_sql = quote_ident(&index_table_name(&definition.name, index_name));
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT projection_json, projection_crc32c FROM {index_sql}"
+        ))
+        .map_err(sqlite_error)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?))
+        })
+        .map_err(sqlite_error)?;
+    for row in rows {
+        let (payload, checksum) = row.map_err(sqlite_error)?;
+        verify_payload_checksum(
+            RowChecksumMode::Crc32c,
+            "projection_json",
+            &payload,
+            checksum,
+        )?;
+    }
     Ok(())
 }
 
@@ -1766,6 +2001,87 @@ mod tests {
         assert!(error.message.contains("Cannot enable SQLite row checksums"));
 
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn migration_enables_row_checksums_for_existing_database() {
+        let path = temp_path("checksum-migrate");
+        let backup = temp_path("checksum-migrate-backup");
+        {
+            let mut storage = SqliteStorage::open(&path).unwrap();
+            storage.create_table(table_with_gsi("Users")).unwrap();
+            storage
+                .put_item(
+                    "Users",
+                    Key::new(AttributeValue::S("user#1".to_string()), None),
+                    item_with_email("user#1", "Ada", "ada@example.test"),
+                )
+                .unwrap();
+        }
+
+        let report = enable_row_checksums(&path, &backup).unwrap();
+        assert_eq!(report.tables, 1);
+        assert_eq!(report.base_rows, 1);
+        assert_eq!(report.index_rows, 1);
+        assert!(backup.exists());
+
+        let storage = SqliteStorage::open_with_options(
+            &path,
+            SqliteStorageOptions::new().with_row_checksums(RowChecksumMode::Crc32c),
+        )
+        .unwrap();
+        assert!(
+            storage
+                .get_item(
+                    "Users",
+                    &Key::new(AttributeValue::S("user#1".to_string()), None)
+                )
+                .unwrap()
+                .output
+                .is_some()
+        );
+        assert_eq!(
+            storage
+                .scan("Users", Some("ByEmail"), None, None)
+                .unwrap()
+                .output
+                .items
+                .len(),
+            1
+        );
+
+        let backup_storage = SqliteStorage::open(&backup).unwrap();
+        assert!(
+            backup_storage
+                .get_item(
+                    "Users",
+                    &Key::new(AttributeValue::S("user#1".to_string()), None)
+                )
+                .unwrap()
+                .output
+                .is_some()
+        );
+
+        remove_file_and_manifest(path);
+        remove_file_and_manifest(backup);
+    }
+
+    #[test]
+    fn migration_rejects_existing_backup_path() {
+        let path = temp_path("checksum-migrate-existing-backup");
+        let backup = temp_path("checksum-migrate-existing-backup-copy");
+        {
+            let mut storage = SqliteStorage::open(&path).unwrap();
+            storage.create_table(table("Users")).unwrap();
+        }
+        std::fs::write(&backup, b"existing").unwrap();
+
+        let error = enable_row_checksums(&path, &backup).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::ValidationException);
+        assert!(error.message.contains("Backup path already exists"));
+
+        remove_file_and_manifest(path);
+        remove_file_and_manifest(backup);
     }
 
     #[test]
