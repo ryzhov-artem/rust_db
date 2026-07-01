@@ -167,6 +167,7 @@ fn http_config(
             storage,
             Some(format!("http://{actual_addr}")),
         )
+        .with_sqlite_row_checksums(row_checksum_name(cli.row_checksums))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

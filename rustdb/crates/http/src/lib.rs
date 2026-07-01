@@ -19,6 +19,7 @@ use rustdb_protocol::{
     ErrorKind, OperationName, ProtocolError, Target, decode_request, encode_response,
 };
 use rustdb_storage::Storage;
+use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, RwLock};
 use tower_http::cors::{Any, CorsLayer};
@@ -54,6 +55,7 @@ pub struct HttpConfig {
     pub service_version: String,
     pub storage: String,
     pub address: Option<String>,
+    pub sqlite_row_checksums: String,
 }
 
 impl HttpConfig {
@@ -72,6 +74,7 @@ impl HttpConfig {
             service_version: DEFAULT_SERVICE_VERSION.to_string(),
             storage: "memory".to_string(),
             address: None,
+            sqlite_row_checksums: "none".to_string(),
         }
     }
 
@@ -98,6 +101,11 @@ impl HttpConfig {
         self.service_version = service_version.into();
         self.storage = storage.into();
         self.address = address;
+        self
+    }
+
+    pub fn with_sqlite_row_checksums(mut self, sqlite_row_checksums: impl Into<String>) -> Self {
+        self.sqlite_row_checksums = sqlite_row_checksums.into();
         self
     }
 }
@@ -184,6 +192,7 @@ where
         router
             .route("/_rustdb/admin/health", get(admin_health))
             .route("/_rustdb/admin/metrics", get(admin_metrics))
+            .route("/_rustdb/admin/checksum", get(admin_checksum))
             .route("/_rustdb/admin/events", get(admin_events))
     } else {
         router
@@ -216,6 +225,7 @@ where
         router
             .route("/_rustdb/admin/health", get(admin_health_serial))
             .route("/_rustdb/admin/metrics", get(admin_metrics_serial))
+            .route("/_rustdb/admin/checksum", get(admin_checksum_serial))
             .route("/_rustdb/admin/events", get(admin_events_serial))
     } else {
         router
@@ -266,7 +276,11 @@ async fn admin_health<S>(State(state): State<AppState<S>>) -> HttpResponse {
 }
 
 async fn admin_metrics<S>(State(state): State<AppState<S>>) -> HttpResponse {
-    admin_json_response(state.config.observability.metrics().snapshot())
+    admin_metrics_response(&state.config)
+}
+
+async fn admin_checksum<S>(State(state): State<AppState<S>>) -> HttpResponse {
+    admin_json_response(checksum_status_json(&state.config))
 }
 
 async fn admin_events<S>(
@@ -281,7 +295,11 @@ async fn admin_health_serial<S>(State(state): State<SerialAppState<S>>) -> HttpR
 }
 
 async fn admin_metrics_serial<S>(State(state): State<SerialAppState<S>>) -> HttpResponse {
-    admin_json_response(state.config.observability.metrics().snapshot())
+    admin_metrics_response(&state.config)
+}
+
+async fn admin_checksum_serial<S>(State(state): State<SerialAppState<S>>) -> HttpResponse {
+    admin_json_response(checksum_status_json(&state.config))
 }
 
 async fn admin_events_serial<S>(
@@ -292,13 +310,48 @@ async fn admin_events_serial<S>(
 }
 
 fn admin_health_response(config: &HttpConfig) -> HttpResponse {
-    admin_json_response(config.observability.health_snapshot(
+    let mut value = serde_json::to_value(config.observability.health_snapshot(
         config.service_version.clone(),
         config.storage.clone(),
         compat_name(config.compat).to_string(),
         config.address.clone(),
         config.admin_api,
     ))
+    .unwrap_or_else(|_| json!({}));
+    if let Value::Object(map) = &mut value {
+        map.insert("checksum".to_string(), checksum_status_json(config));
+    }
+    admin_json_response(value)
+}
+
+fn admin_metrics_response(config: &HttpConfig) -> HttpResponse {
+    let mut value = serde_json::to_value(config.observability.metrics().snapshot())
+        .unwrap_or_else(|_| json!({}));
+    if let Value::Object(map) = &mut value {
+        map.insert("checksum".to_string(), checksum_metrics_json(config));
+    }
+    admin_json_response(value)
+}
+
+fn checksum_status_json(config: &HttpConfig) -> Value {
+    json!({
+        "algorithm": "crc32c",
+        "backend": rustdb_checksum::backend_name(),
+        "sqlite_row_checksums": config.sqlite_row_checksums,
+    })
+}
+
+fn checksum_metrics_json(config: &HttpConfig) -> Value {
+    json!({
+        "algorithm": "crc32c",
+        "backend": rustdb_checksum::backend_name(),
+        "verifications_total": 0,
+        "mismatches_total": 0,
+        "bytes_checked_total": 0,
+        "snapshot_checksum_validations_total": 0,
+        "snapshot_checksum_failures_total": 0,
+        "sqlite_row_checksum_enabled_databases_total": if config.sqlite_row_checksums == "crc32c" { 1 } else { 0 },
+    })
 }
 
 fn admin_events_response(
@@ -1392,7 +1445,8 @@ mod tests {
         let config = HttpConfig::fast_tests()
             .with_observability(observability)
             .with_admin_api(true)
-            .with_runtime_metadata("test-version", "memory", None);
+            .with_runtime_metadata("test-version", "memory", None)
+            .with_sqlite_row_checksums("crc32c");
         let (addr, server) = spawn_server(config).await;
 
         let response = get(&addr, "/_rustdb/admin/health").await;
@@ -1404,6 +1458,15 @@ mod tests {
         assert_eq!(response.json()["version"], "test-version");
         assert_eq!(response.json()["storage"], "memory");
         assert_eq!(response.json()["admin_api"], true);
+        assert_eq!(response.json()["checksum"]["algorithm"], "crc32c");
+        assert_eq!(
+            response.json()["checksum"]["backend"],
+            rustdb_checksum::backend_name()
+        );
+        assert_eq!(
+            response.json()["checksum"]["sqlite_row_checksums"],
+            "crc32c"
+        );
 
         let response = post(
             &addr,
@@ -1441,6 +1504,17 @@ mod tests {
         assert_eq!(metrics.status, 200);
         assert_eq!(metrics.json()["total_requests"], 2);
         assert_eq!(metrics.json()["requests_by_operation"]["PutItem"], 1);
+        assert_eq!(metrics.json()["checksum"]["algorithm"], "crc32c");
+        assert_eq!(
+            metrics.json()["checksum"]["sqlite_row_checksum_enabled_databases_total"],
+            1
+        );
+
+        let checksum = get(&addr, "/_rustdb/admin/checksum").await;
+        assert_eq!(checksum.status, 200);
+        assert_eq!(checksum.json()["algorithm"], "crc32c");
+        assert_eq!(checksum.json()["backend"], rustdb_checksum::backend_name());
+        assert_eq!(checksum.json()["sqlite_row_checksums"], "crc32c");
 
         let events = get(&addr, "/_rustdb/admin/events?limit=100").await;
         assert_eq!(events.status, 200);

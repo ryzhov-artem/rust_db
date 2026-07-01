@@ -46,6 +46,7 @@ enum Command {
 #[derive(Debug, Subcommand)]
 enum ChecksumCommand {
     Backend,
+    Status,
     Crc32c {
         #[arg(long)]
         string: Option<String>,
@@ -119,6 +120,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         )?,
         Command::Checksum { command } => match command {
             ChecksumCommand::Backend => checksum_backend_json(),
+            ChecksumCommand::Status => get_json(&cli.endpoint, "/_rustdb/admin/checksum")?,
             ChecksumCommand::Crc32c {
                 string,
                 file,
@@ -533,6 +535,18 @@ mod tests {
         } = cli.command
         else {
             panic!("expected checksum backend command");
+        };
+    }
+
+    #[test]
+    fn parses_checksum_status_command() {
+        let cli = Cli::try_parse_from(["rustdbctl", "checksum", "status"]).unwrap();
+
+        let Command::Checksum {
+            command: ChecksumCommand::Status,
+        } = cli.command
+        else {
+            panic!("expected checksum status command");
         };
     }
 

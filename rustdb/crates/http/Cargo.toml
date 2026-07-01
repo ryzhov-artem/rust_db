@@ -7,6 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 axum = "0.8"
+rustdb-checksum = { path = "../checksum" }
 rustdb-protocol = { path = "../protocol" }
 rustdb-engine = { path = "../engine" }
 rustdb-observability = { path = "../observability" }
