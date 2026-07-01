@@ -1017,6 +1017,7 @@ name = "rustdb-cli"
 version = "2.0.0"
 dependencies = [
  "clap",
+ "rustdb-checksum",
  "rustdb-storage-sqlite",
  "serde_json",
 ]

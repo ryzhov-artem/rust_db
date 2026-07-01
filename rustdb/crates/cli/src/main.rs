@@ -1,7 +1,9 @@
 use std::error::Error;
+use std::hint::black_box;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
+use std::time::Instant;
 
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
@@ -27,9 +29,32 @@ enum Command {
         #[arg(long, default_value_t = 100)]
         limit: usize,
     },
+    Checksum {
+        #[command(subcommand)]
+        command: ChecksumCommand,
+    },
     Sqlite {
         #[command(subcommand)]
         command: SqliteCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ChecksumCommand {
+    Backend,
+    Crc32c {
+        #[arg(long)]
+        string: Option<String>,
+        #[arg(long)]
+        file: Option<PathBuf>,
+        #[arg(long)]
+        stdin: bool,
+    },
+    Bench {
+        #[arg(long, default_value_t = 1024 * 1024)]
+        size: usize,
+        #[arg(long, default_value_t = 1000)]
+        iterations: usize,
     },
 }
 
@@ -52,6 +77,15 @@ fn main() -> Result<(), Box<dyn Error>> {
             &cli.endpoint,
             &format!("/_rustdb/admin/events?limit={limit}"),
         )?,
+        Command::Checksum { command } => match command {
+            ChecksumCommand::Backend => checksum_backend_json(),
+            ChecksumCommand::Crc32c {
+                string,
+                file,
+                stdin,
+            } => checksum_crc32c_json(string, file, stdin)?,
+            ChecksumCommand::Bench { size, iterations } => checksum_bench_json(size, iterations),
+        },
         Command::Sqlite {
             command: SqliteCommand::EnableRowChecksums { db_path, backup },
         } => {
@@ -69,6 +103,87 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     println!("{}", serde_json::to_string_pretty(&value)?);
     Ok(())
+}
+
+fn checksum_backend_json() -> Value {
+    json!({
+        "algorithm": "crc32c",
+        "backend": rustdb_checksum::backend_name(),
+        "environment_override": rustdb_checksum::environment_override(),
+        "target_arch": rustdb_checksum::target_arch(),
+        "hardware_crc_detected": rustdb_checksum::hardware_crc_detected(),
+    })
+}
+
+fn checksum_crc32c_json(
+    string: Option<String>,
+    file: Option<PathBuf>,
+    stdin: bool,
+) -> Result<Value, Box<dyn Error>> {
+    let (input, bytes) = checksum_input(string, file, stdin)?;
+    let crc32c = rustdb_checksum::crc32c(&bytes);
+    Ok(json!({
+        "algorithm": "crc32c",
+        "backend": rustdb_checksum::backend_name(),
+        "input": input,
+        "size_bytes": bytes.len(),
+        "crc32c_hex": format!("{crc32c:08x}"),
+        "crc32c_u32": crc32c,
+    }))
+}
+
+fn checksum_input(
+    string: Option<String>,
+    file: Option<PathBuf>,
+    stdin: bool,
+) -> Result<(&'static str, Vec<u8>), Box<dyn Error>> {
+    let selected = usize::from(string.is_some()) + usize::from(file.is_some()) + usize::from(stdin);
+    if selected != 1 {
+        return Err("checksum crc32c requires exactly one of --string, --file, or --stdin".into());
+    }
+    if let Some(value) = string {
+        return Ok(("string", value.into_bytes()));
+    }
+    if let Some(path) = file {
+        return Ok(("file", std::fs::read(path)?));
+    }
+
+    let mut bytes = Vec::new();
+    std::io::stdin().read_to_end(&mut bytes)?;
+    Ok(("stdin", bytes))
+}
+
+fn checksum_bench_json(size: usize, iterations: usize) -> Value {
+    let data = checksum_test_data(size);
+    let started = Instant::now();
+    let mut checksum = 0u32;
+    for _ in 0..iterations {
+        checksum = checksum.wrapping_add(rustdb_checksum::crc32c(black_box(&data)));
+    }
+    let elapsed = started.elapsed();
+    let bytes = size as f64 * iterations as f64;
+    let throughput_mib_s = if elapsed.is_zero() {
+        0.0
+    } else {
+        bytes / elapsed.as_secs_f64() / 1024.0 / 1024.0
+    };
+    json!({
+        "algorithm": "crc32c",
+        "backend": rustdb_checksum::backend_name(),
+        "size_bytes": size,
+        "iterations": iterations,
+        "crc32c_accumulator_hex": format!("{checksum:08x}"),
+        "elapsed_ms": elapsed.as_secs_f64() * 1000.0,
+        "throughput_mib_s": throughput_mib_s,
+    })
+}
+
+fn checksum_test_data(size: usize) -> Vec<u8> {
+    let mut data = vec![0u8; size];
+    for (index, byte) in data.iter_mut().enumerate() {
+        *byte = (index as u8).wrapping_mul(31).wrapping_add(17);
+    }
+    data
 }
 
 fn get_json(endpoint: &str, path: &str) -> Result<Value, Box<dyn Error>> {
@@ -167,5 +282,58 @@ mod tests {
         };
         assert_eq!(db_path, PathBuf::from("data/rustdb.sqlite"));
         assert_eq!(backup, PathBuf::from("data/rustdb-before-checksums.sqlite"));
+    }
+
+    #[test]
+    fn parses_checksum_backend_command() {
+        let cli = Cli::try_parse_from(["rustdbctl", "checksum", "backend"]).unwrap();
+
+        let Command::Checksum {
+            command: ChecksumCommand::Backend,
+        } = cli.command
+        else {
+            panic!("expected checksum backend command");
+        };
+    }
+
+    #[test]
+    fn parses_checksum_crc32c_string_command() {
+        let cli = Cli::try_parse_from(["rustdbctl", "checksum", "crc32c", "--string", "123456789"])
+            .unwrap();
+
+        let Command::Checksum {
+            command:
+                ChecksumCommand::Crc32c {
+                    string,
+                    file,
+                    stdin,
+                },
+        } = cli.command
+        else {
+            panic!("expected checksum crc32c command");
+        };
+        assert_eq!(string.as_deref(), Some("123456789"));
+        assert_eq!(file, None);
+        assert!(!stdin);
+    }
+
+    #[test]
+    fn rejects_multiple_checksum_inputs() {
+        let error = checksum_input(Some("abc".to_string()), Some(PathBuf::from("file")), false)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("requires exactly one of --string, --file, or --stdin")
+        );
+    }
+
+    #[test]
+    fn checksum_crc32c_known_vector_json() {
+        let value = checksum_crc32c_json(Some("123456789".to_string()), None, false).unwrap();
+        assert_eq!(value["algorithm"], "crc32c");
+        assert_eq!(value["crc32c_hex"], "e3069283");
+        assert_eq!(value["crc32c_u32"], 3_808_858_755u64);
+        assert_eq!(value["size_bytes"], 9);
     }
 }

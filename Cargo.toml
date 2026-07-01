@@ -15,6 +15,7 @@ rust-version = "1.85"
 default = []
 cli = [
     "dep:clap",
+    "dep:rustdb-checksum",
     "dep:serde_json",
 ]
 
@@ -29,6 +30,7 @@ required-features = ["cli"]
 
 [dependencies]
 rustdb-crypto = { path = "rustdb/crates/crypto" }
+rustdb-checksum = { path = "rustdb/crates/checksum", optional = true }
 rustdb-engine = { path = "rustdb/crates/engine" }
 rustdb-http = { path = "rustdb/crates/http" }
 rustdb-observability = { path = "rustdb/crates/observability" }

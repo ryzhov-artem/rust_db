@@ -8,10 +8,28 @@ pub enum ChecksumBackend {
     Aarch64Crc,
 }
 
+impl ChecksumBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Scalar => "scalar",
+            Self::Aarch64Crc => "aarch64-crc",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BackendOverride {
     Auto,
     Scalar,
+}
+
+impl BackendOverride {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Scalar => "scalar",
+        }
+    }
 }
 
 static BACKEND: OnceLock<ChecksumBackend> = OnceLock::new();
@@ -46,6 +64,22 @@ pub fn backend() -> ChecksumBackend {
     *BACKEND.get_or_init(resolve_backend)
 }
 
+pub fn backend_name() -> &'static str {
+    backend().as_str()
+}
+
+pub fn environment_override() -> &'static str {
+    backend_override().as_str()
+}
+
+pub fn target_arch() -> &'static str {
+    std::env::consts::ARCH
+}
+
+pub fn hardware_crc_detected() -> bool {
+    hardware_crc_available()
+}
+
 fn resolve_backend() -> ChecksumBackend {
     if backend_override() == BackendOverride::Scalar {
         return ChecksumBackend::Scalar;
@@ -56,11 +90,21 @@ fn resolve_backend() -> ChecksumBackend {
 fn detected_backend() -> ChecksumBackend {
     #[cfg(rustdb_checksum_aarch64_crc_c)]
     {
-        if std::arch::is_aarch64_feature_detected!("crc") {
+        if hardware_crc_available() {
             return ChecksumBackend::Aarch64Crc;
         }
     }
     ChecksumBackend::Scalar
+}
+
+fn hardware_crc_available() -> bool {
+    #[cfg(rustdb_checksum_aarch64_crc_c)]
+    {
+        return std::arch::is_aarch64_feature_detected!("crc");
+    }
+
+    #[allow(unreachable_code)]
+    false
 }
 
 fn backend_override() -> BackendOverride {
