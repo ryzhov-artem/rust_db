@@ -19,6 +19,7 @@ const ENCRYPTION_CHECK_AAD: &[u8] = b"rustdb:v1:sqlite:encryption-check";
 const ENCRYPTION_CHECK_PLAINTEXT: &[u8] = b"rustdb-sqlite-payload-encryption-v1";
 const ROW_CHECKSUM_CONFIG_KEY: &str = "row_checksum";
 const ROW_CHECKSUM_CRC32C: &str = "crc32c";
+const SNAPSHOT_FORMAT: &str = "rustdb-snapshot-v1";
 
 pub struct SqliteStorage {
     conn: Connection,
@@ -63,6 +64,15 @@ pub struct RowChecksumMismatch {
     pub kind: String,
     pub column: String,
     pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotVerifyReport {
+    pub path: PathBuf,
+    pub manifest: PathBuf,
+    pub format: String,
+    pub size_bytes: u64,
+    pub crc32c: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -363,6 +373,11 @@ pub fn ensure_database_can_be_migrated_exclusively(
     let conn = Connection::open(db_path.as_ref()).map_err(sqlite_error)?;
     conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK;")
         .map_err(sqlite_error)
+}
+
+pub fn verify_snapshot(path: impl AsRef<Path>) -> Result<SnapshotVerifyReport, ProtocolError> {
+    verify_snapshot_manifest(path.as_ref(), true)?
+        .ok_or_else(|| invalid_snapshot_manifest("missing manifest"))
 }
 
 fn initialize_connection(conn: &Connection) -> Result<(), ProtocolError> {
@@ -1811,7 +1826,7 @@ fn decode_index_payload(
 fn write_snapshot_manifest(path: &Path) -> Result<(), ProtocolError> {
     let bytes = std::fs::read(path).map_err(io_error)?;
     let manifest = serde_json::json!({
-        "format": "rustdb-snapshot-v1",
+        "format": SNAPSHOT_FORMAT,
         "crc32c": format!("{:08x}", crc32c(&bytes)),
         "size_bytes": bytes.len() as u64,
     });
@@ -1820,9 +1835,20 @@ fn write_snapshot_manifest(path: &Path) -> Result<(), ProtocolError> {
 }
 
 fn validate_snapshot_manifest(path: &Path) -> Result<(), ProtocolError> {
+    let _ = verify_snapshot_manifest(path, false)?;
+    Ok(())
+}
+
+fn verify_snapshot_manifest(
+    path: &Path,
+    require_manifest: bool,
+) -> Result<Option<SnapshotVerifyReport>, ProtocolError> {
     let manifest_path = snapshot_manifest_path(path);
     if !manifest_path.exists() {
-        return Ok(());
+        if require_manifest {
+            return Err(invalid_snapshot_manifest("missing manifest"));
+        }
+        return Ok(None);
     }
 
     let manifest = std::fs::read_to_string(&manifest_path).map_err(io_error)?;
@@ -1831,7 +1857,7 @@ fn validate_snapshot_manifest(path: &Path) -> Result<(), ProtocolError> {
         .get("format")
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| invalid_snapshot_manifest("missing format"))?;
-    if format != "rustdb-snapshot-v1" {
+    if format != SNAPSHOT_FORMAT {
         return Err(invalid_snapshot_manifest("unsupported format"));
     }
     let expected_crc32c = manifest
@@ -1852,7 +1878,13 @@ fn validate_snapshot_manifest(path: &Path) -> Result<(), ProtocolError> {
             "Snapshot checksum mismatch",
         ));
     }
-    Ok(())
+    Ok(Some(SnapshotVerifyReport {
+        path: path.to_path_buf(),
+        manifest: manifest_path,
+        format: format.to_string(),
+        size_bytes: actual_size,
+        crc32c: actual_crc32c,
+    }))
 }
 
 fn snapshot_manifest_path(path: &Path) -> PathBuf {
@@ -2522,7 +2554,7 @@ mod tests {
 
         let bytes = std::fs::read(&snapshot).unwrap();
         let manifest_path = snapshot_manifest_path(&snapshot);
-        let manifest = std::fs::read_to_string(manifest_path).unwrap();
+        let manifest = std::fs::read_to_string(&manifest_path).unwrap();
         let manifest: serde_json::Value = serde_json::from_str(&manifest).unwrap();
         assert_eq!(manifest["format"], "rustdb-snapshot-v1");
         assert_eq!(
@@ -2531,7 +2563,29 @@ mod tests {
         );
         assert_eq!(manifest["size_bytes"], bytes.len() as u64);
 
+        let report = verify_snapshot(&snapshot).unwrap();
+        assert_eq!(report.path, snapshot.clone());
+        assert_eq!(report.manifest, manifest_path);
+        assert_eq!(report.format, SNAPSHOT_FORMAT);
+        assert_eq!(report.size_bytes, bytes.len() as u64);
+        assert_eq!(
+            report.crc32c,
+            format!("{:08x}", rustdb_checksum::crc32c(&bytes))
+        );
+
         remove_file_and_manifest(source);
+        remove_file_and_manifest(snapshot);
+    }
+
+    #[test]
+    fn snapshot_verify_requires_manifest() {
+        let snapshot = temp_path("manifest-missing-snapshot");
+        std::fs::write(&snapshot, b"not a real snapshot").unwrap();
+
+        let error = verify_snapshot(&snapshot).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InternalServerError);
+        assert!(error.message.contains("missing manifest"));
+
         remove_file_and_manifest(snapshot);
     }
 

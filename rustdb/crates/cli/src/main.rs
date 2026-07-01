@@ -37,6 +37,10 @@ enum Command {
         #[command(subcommand)]
         command: SqliteCommand,
     },
+    Snapshot {
+        #[command(subcommand)]
+        command: SnapshotCommand,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -96,6 +100,14 @@ enum SqliteChecksumCommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum SnapshotCommand {
+    Verify {
+        #[arg(long)]
+        path: PathBuf,
+    },
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let cli = Cli::parse();
     let value = match cli.command {
@@ -135,6 +147,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                 SqliteChecksumCommand::Status { db_path } => sqlite_checksum_status_json(db_path)?,
                 SqliteChecksumCommand::Verify { db_path } => sqlite_checksum_verify_json(db_path)?,
             },
+        },
+        Command::Snapshot { command } => match command {
+            SnapshotCommand::Verify { path } => snapshot_verify_json(path)?,
         },
     };
     println!("{}", serde_json::to_string_pretty(&value)?);
@@ -301,6 +316,18 @@ fn sqlite_checksum_verify_json(db_path: PathBuf) -> Result<Value, Box<dyn Error>
         "base_rows_verified": report.base_rows_verified,
         "index_rows_verified": report.index_rows_verified,
         "mismatches": mismatches,
+    }))
+}
+
+fn snapshot_verify_json(path: PathBuf) -> Result<Value, Box<dyn Error>> {
+    let report = rustdb_storage_sqlite::verify_snapshot(&path)?;
+    Ok(json!({
+        "status": "ok",
+        "path": report.path,
+        "manifest": report.manifest,
+        "format": report.format,
+        "size_bytes": report.size_bytes,
+        "crc32c": report.crc32c,
     }))
 }
 
@@ -475,6 +502,26 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("requires --yes"));
+    }
+
+    #[test]
+    fn parses_snapshot_verify_command() {
+        let cli = Cli::try_parse_from([
+            "rustdbctl",
+            "snapshot",
+            "verify",
+            "--path",
+            "snapshot.sqlite",
+        ])
+        .unwrap();
+
+        let Command::Snapshot {
+            command: SnapshotCommand::Verify { path },
+        } = cli.command
+        else {
+            panic!("expected snapshot verify command");
+        };
+        assert_eq!(path, PathBuf::from("snapshot.sqlite"));
     }
 
     #[test]
