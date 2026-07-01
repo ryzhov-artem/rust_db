@@ -66,6 +66,34 @@ enum SqliteCommand {
         #[arg(long)]
         backup: PathBuf,
     },
+    Checksum {
+        #[command(subcommand)]
+        command: SqliteChecksumCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SqliteChecksumCommand {
+    Enable {
+        #[arg(long)]
+        db_path: PathBuf,
+        #[arg(long)]
+        backup: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        require_stopped_check: bool,
+    },
+    Status {
+        #[arg(long)]
+        db_path: PathBuf,
+    },
+    Verify {
+        #[arg(long)]
+        db_path: PathBuf,
+    },
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -86,20 +114,28 @@ fn main() -> Result<(), Box<dyn Error>> {
             } => checksum_crc32c_json(string, file, stdin)?,
             ChecksumCommand::Bench { size, iterations } => checksum_bench_json(size, iterations),
         },
-        Command::Sqlite {
-            command: SqliteCommand::EnableRowChecksums { db_path, backup },
-        } => {
-            let report = rustdb_storage_sqlite::enable_row_checksums(&db_path, &backup)?;
-            json!({
-                "status": "ok",
-                "operation": "sqlite.enable_row_checksums",
-                "db_path": report.db_path,
-                "backup_path": report.backup_path,
-                "tables": report.tables,
-                "base_rows": report.base_rows,
-                "index_rows": report.index_rows,
-            })
-        }
+        Command::Sqlite { command } => match command {
+            SqliteCommand::EnableRowChecksums { db_path, backup } => {
+                sqlite_checksum_enable_json(db_path, backup, false, true, false)?
+            }
+            SqliteCommand::Checksum { command } => match command {
+                SqliteChecksumCommand::Enable {
+                    db_path,
+                    backup,
+                    dry_run,
+                    yes,
+                    require_stopped_check,
+                } => sqlite_checksum_enable_json(
+                    db_path,
+                    backup,
+                    dry_run,
+                    yes,
+                    require_stopped_check,
+                )?,
+                SqliteChecksumCommand::Status { db_path } => sqlite_checksum_status_json(db_path)?,
+                SqliteChecksumCommand::Verify { db_path } => sqlite_checksum_verify_json(db_path)?,
+            },
+        },
     };
     println!("{}", serde_json::to_string_pretty(&value)?);
     Ok(())
@@ -184,6 +220,88 @@ fn checksum_test_data(size: usize) -> Vec<u8> {
         *byte = (index as u8).wrapping_mul(31).wrapping_add(17);
     }
     data
+}
+
+fn sqlite_checksum_enable_json(
+    db_path: PathBuf,
+    backup: PathBuf,
+    dry_run: bool,
+    yes: bool,
+    require_stopped_check: bool,
+) -> Result<Value, Box<dyn Error>> {
+    if dry_run {
+        let status = rustdb_storage_sqlite::row_checksum_status(&db_path)?;
+        return Ok(json!({
+            "status": "ok",
+            "operation": "sqlite.checksum.enable",
+            "dry_run": true,
+            "db_path": db_path,
+            "backup_path": backup,
+            "row_checksums": status.row_checksums,
+            "tables": status.tables,
+            "base_rows": status.base_rows,
+            "index_rows": status.index_rows,
+            "has_checksum_columns": status.has_checksum_columns,
+            "backup_exists": backup.exists(),
+            "would_enable_row_checksums": status.row_checksums != "crc32c",
+        }));
+    }
+
+    if !yes {
+        return Err("sqlite checksum enable requires --yes unless --dry-run is used".into());
+    }
+    if require_stopped_check {
+        rustdb_storage_sqlite::ensure_database_can_be_migrated_exclusively(&db_path)?;
+    }
+    let report = rustdb_storage_sqlite::enable_row_checksums(&db_path, &backup)?;
+    Ok(json!({
+        "status": "ok",
+        "operation": "sqlite.checksum.enable",
+        "dry_run": false,
+        "db_path": report.db_path,
+        "backup_path": report.backup_path,
+        "tables": report.tables,
+        "base_rows": report.base_rows,
+        "index_rows": report.index_rows,
+    }))
+}
+
+fn sqlite_checksum_status_json(db_path: PathBuf) -> Result<Value, Box<dyn Error>> {
+    let report = rustdb_storage_sqlite::row_checksum_status(&db_path)?;
+    Ok(json!({
+        "db_path": report.db_path,
+        "row_checksums": report.row_checksums,
+        "tables": report.tables,
+        "base_rows": report.base_rows,
+        "index_rows": report.index_rows,
+        "has_checksum_columns": report.has_checksum_columns,
+    }))
+}
+
+fn sqlite_checksum_verify_json(db_path: PathBuf) -> Result<Value, Box<dyn Error>> {
+    let report = rustdb_storage_sqlite::verify_row_checksums(&db_path)?;
+    let mismatches = report
+        .mismatches
+        .into_iter()
+        .map(|mismatch| {
+            json!({
+                "table": mismatch.table,
+                "index": mismatch.index,
+                "kind": mismatch.kind,
+                "column": mismatch.column,
+                "message": mismatch.message,
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({
+        "status": if mismatches.is_empty() { "ok" } else { "error" },
+        "db_path": report.db_path,
+        "row_checksums": report.row_checksums,
+        "tables": report.tables,
+        "base_rows_verified": report.base_rows_verified,
+        "index_rows_verified": report.index_rows_verified,
+        "mismatches": mismatches,
+    }))
 }
 
 fn get_json(endpoint: &str, path: &str) -> Result<Value, Box<dyn Error>> {
@@ -282,6 +400,81 @@ mod tests {
         };
         assert_eq!(db_path, PathBuf::from("data/rustdb.sqlite"));
         assert_eq!(backup, PathBuf::from("data/rustdb-before-checksums.sqlite"));
+    }
+
+    #[test]
+    fn parses_structured_sqlite_checksum_enable_command() {
+        let cli = Cli::try_parse_from([
+            "rustdbctl",
+            "sqlite",
+            "checksum",
+            "enable",
+            "--db-path",
+            "data/rustdb.sqlite",
+            "--backup",
+            "data/rustdb-before-checksums.sqlite",
+            "--dry-run",
+        ])
+        .unwrap();
+
+        let Command::Sqlite {
+            command:
+                SqliteCommand::Checksum {
+                    command:
+                        SqliteChecksumCommand::Enable {
+                            db_path,
+                            backup,
+                            dry_run,
+                            yes,
+                            require_stopped_check,
+                        },
+                },
+        } = cli.command
+        else {
+            panic!("expected sqlite checksum enable command");
+        };
+        assert_eq!(db_path, PathBuf::from("data/rustdb.sqlite"));
+        assert_eq!(backup, PathBuf::from("data/rustdb-before-checksums.sqlite"));
+        assert!(dry_run);
+        assert!(!yes);
+        assert!(!require_stopped_check);
+    }
+
+    #[test]
+    fn parses_sqlite_checksum_status_command() {
+        let cli = Cli::try_parse_from([
+            "rustdbctl",
+            "sqlite",
+            "checksum",
+            "status",
+            "--db-path",
+            "data/rustdb.sqlite",
+        ])
+        .unwrap();
+
+        let Command::Sqlite {
+            command:
+                SqliteCommand::Checksum {
+                    command: SqliteChecksumCommand::Status { db_path },
+                },
+        } = cli.command
+        else {
+            panic!("expected sqlite checksum status command");
+        };
+        assert_eq!(db_path, PathBuf::from("data/rustdb.sqlite"));
+    }
+
+    #[test]
+    fn structured_sqlite_checksum_enable_requires_yes() {
+        let error = sqlite_checksum_enable_json(
+            PathBuf::from("data/rustdb.sqlite"),
+            PathBuf::from("data/rustdb-before-checksums.sqlite"),
+            false,
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("requires --yes"));
     }
 
     #[test]

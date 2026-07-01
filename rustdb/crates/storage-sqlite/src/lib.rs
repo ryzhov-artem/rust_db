@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use rustdb_checksum::crc32c;
 use rustdb_crypto::{EncryptionProvider, PayloadCrypto};
 use rustdb_protocol::{
@@ -36,6 +36,35 @@ pub struct RowChecksumMigrationReport {
     pub index_rows: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowChecksumStatusReport {
+    pub db_path: PathBuf,
+    pub row_checksums: String,
+    pub tables: usize,
+    pub base_rows: usize,
+    pub index_rows: usize,
+    pub has_checksum_columns: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowChecksumVerifyReport {
+    pub db_path: PathBuf,
+    pub row_checksums: String,
+    pub tables: usize,
+    pub base_rows_verified: usize,
+    pub index_rows_verified: usize,
+    pub mismatches: Vec<RowChecksumMismatch>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowChecksumMismatch {
+    pub table: String,
+    pub index: Option<String>,
+    pub kind: String,
+    pub column: String,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowChecksumMode {
     Disabled,
@@ -43,6 +72,13 @@ pub enum RowChecksumMode {
 }
 
 impl RowChecksumMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "none",
+            Self::Crc32c => ROW_CHECKSUM_CRC32C,
+        }
+    }
+
     fn config_value(self) -> Option<&'static str> {
         match self {
             Self::Disabled => None,
@@ -271,6 +307,64 @@ pub fn enable_row_checksums(
     })
 }
 
+pub fn row_checksum_status(
+    db_path: impl AsRef<Path>,
+) -> Result<RowChecksumStatusReport, ProtocolError> {
+    let db_path = db_path.as_ref();
+    let conn = open_readonly_database(db_path)?;
+    let definitions = table_definitions_from_connection(&conn)?;
+    let row_checksums = configured_row_checksum_mode(&conn)?;
+    let (base_rows, index_rows, has_checksum_columns) =
+        inspect_row_checksum_tables(&conn, &definitions)?;
+
+    Ok(RowChecksumStatusReport {
+        db_path: db_path.to_path_buf(),
+        row_checksums: row_checksums.as_str().to_string(),
+        tables: definitions.len(),
+        base_rows,
+        index_rows,
+        has_checksum_columns,
+    })
+}
+
+pub fn verify_row_checksums(
+    db_path: impl AsRef<Path>,
+) -> Result<RowChecksumVerifyReport, ProtocolError> {
+    let db_path = db_path.as_ref();
+    let conn = open_readonly_database(db_path)?;
+    let definitions = table_definitions_from_connection(&conn)?;
+    let row_checksums = configured_row_checksum_mode(&conn)?;
+    let mut report = RowChecksumVerifyReport {
+        db_path: db_path.to_path_buf(),
+        row_checksums: row_checksums.as_str().to_string(),
+        tables: definitions.len(),
+        base_rows_verified: 0,
+        index_rows_verified: 0,
+        mismatches: Vec::new(),
+    };
+
+    if row_checksums == RowChecksumMode::Disabled {
+        return Ok(report);
+    }
+
+    for definition in &definitions {
+        verify_base_row_checksums_collect(&conn, definition, &mut report)?;
+        for index in definition.secondary_indexes() {
+            verify_index_row_checksums_collect(&conn, definition, &index.name, &mut report)?;
+        }
+    }
+
+    Ok(report)
+}
+
+pub fn ensure_database_can_be_migrated_exclusively(
+    db_path: impl AsRef<Path>,
+) -> Result<(), ProtocolError> {
+    let conn = Connection::open(db_path.as_ref()).map_err(sqlite_error)?;
+    conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK;")
+        .map_err(sqlite_error)
+}
+
 fn initialize_connection(conn: &Connection) -> Result<(), ProtocolError> {
     conn.execute_batch(
         "PRAGMA foreign_keys = ON;
@@ -308,6 +402,91 @@ fn table_definitions_from_connection(
         definitions.push(decode_table_definition(&row.map_err(sqlite_error)?)?);
     }
     Ok(definitions)
+}
+
+fn open_readonly_database(path: &Path) -> Result<Connection, ProtocolError> {
+    if !path.exists() {
+        return Err(ProtocolError::new(
+            ErrorKind::ValidationException,
+            format!("SQLite database does not exist: {}", path.display()),
+        ));
+    }
+    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(sqlite_error)
+}
+
+fn configured_row_checksum_mode(conn: &Connection) -> Result<RowChecksumMode, ProtocolError> {
+    match config_value(conn, ROW_CHECKSUM_CONFIG_KEY)?.as_deref() {
+        None => Ok(RowChecksumMode::Disabled),
+        Some(ROW_CHECKSUM_CRC32C) => Ok(RowChecksumMode::Crc32c),
+        Some(value) => Err(ProtocolError::new(
+            ErrorKind::ValidationException,
+            format!("Unsupported SQLite row checksum mode: {value}"),
+        )),
+    }
+}
+
+fn inspect_row_checksum_tables(
+    conn: &Connection,
+    definitions: &[TableDefinition],
+) -> Result<(usize, usize, bool), ProtocolError> {
+    let mut base_rows = 0;
+    let mut index_rows = 0;
+    let mut checksum_table_count = 0;
+    let mut checksum_column_count = 0;
+
+    for definition in definitions {
+        checksum_table_count += 1;
+        let table_name = item_table_name(&definition.name);
+        base_rows += count_rows(conn, &table_name)?;
+        if column_exists(conn, &table_name, "item_crc32c")? {
+            checksum_column_count += 1;
+        }
+
+        for index in definition.secondary_indexes() {
+            checksum_table_count += 1;
+            let index_table = index_table_name(&definition.name, &index.name);
+            index_rows += count_rows(conn, &index_table)?;
+            if column_exists(conn, &index_table, "projection_crc32c")? {
+                checksum_column_count += 1;
+            }
+        }
+    }
+
+    Ok((
+        base_rows,
+        index_rows,
+        checksum_table_count > 0 && checksum_table_count == checksum_column_count,
+    ))
+}
+
+fn count_rows(conn: &Connection, table_name: &str) -> Result<usize, ProtocolError> {
+    let table_sql = quote_ident(table_name);
+    let count: i64 = conn
+        .query_row(&format!("SELECT COUNT(*) FROM {table_sql}"), [], |row| {
+            row.get(0)
+        })
+        .map_err(sqlite_error)?;
+    Ok(count.max(0) as usize)
+}
+
+fn column_exists(
+    conn: &Connection,
+    table_name: &str,
+    column_name: &str,
+) -> Result<bool, ProtocolError> {
+    let table_sql = quote_ident(table_name);
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table_sql})"))
+        .map_err(sqlite_error)?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(sqlite_error)?;
+    for row in rows {
+        if row.map_err(sqlite_error)? == column_name {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn validate_encryption_config(
@@ -945,6 +1124,116 @@ fn verify_index_row_checksums(
         )?;
     }
     Ok(())
+}
+
+fn verify_base_row_checksums_collect(
+    conn: &Connection,
+    definition: &TableDefinition,
+    report: &mut RowChecksumVerifyReport,
+) -> Result<(), ProtocolError> {
+    let table_name = item_table_name(&definition.name);
+    if !column_exists(conn, &table_name, "item_crc32c")? {
+        report.mismatches.push(row_checksum_mismatch_report(
+            &definition.name,
+            None,
+            "base_row",
+            "item_crc32c",
+            "SQLite row checksum column missing for item_json",
+        ));
+        return Ok(());
+    }
+
+    let table_sql = quote_ident(&table_name);
+    let mut stmt = conn
+        .prepare(&format!("SELECT item_json, item_crc32c FROM {table_sql}"))
+        .map_err(sqlite_error)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?))
+        })
+        .map_err(sqlite_error)?;
+    for row in rows {
+        report.base_rows_verified += 1;
+        let (payload, checksum) = row.map_err(sqlite_error)?;
+        if let Err(error) =
+            verify_payload_checksum(RowChecksumMode::Crc32c, "item_json", &payload, checksum)
+        {
+            report.mismatches.push(row_checksum_mismatch_report(
+                &definition.name,
+                None,
+                "base_row",
+                "item_json",
+                error.message,
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_index_row_checksums_collect(
+    conn: &Connection,
+    definition: &TableDefinition,
+    index_name: &str,
+    report: &mut RowChecksumVerifyReport,
+) -> Result<(), ProtocolError> {
+    let index_table = index_table_name(&definition.name, index_name);
+    if !column_exists(conn, &index_table, "projection_crc32c")? {
+        report.mismatches.push(row_checksum_mismatch_report(
+            &definition.name,
+            Some(index_name.to_string()),
+            "index_row",
+            "projection_crc32c",
+            "SQLite row checksum column missing for projection_json",
+        ));
+        return Ok(());
+    }
+
+    let index_sql = quote_ident(&index_table);
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT projection_json, projection_crc32c FROM {index_sql}"
+        ))
+        .map_err(sqlite_error)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?))
+        })
+        .map_err(sqlite_error)?;
+    for row in rows {
+        report.index_rows_verified += 1;
+        let (payload, checksum) = row.map_err(sqlite_error)?;
+        if let Err(error) = verify_payload_checksum(
+            RowChecksumMode::Crc32c,
+            "projection_json",
+            &payload,
+            checksum,
+        ) {
+            report.mismatches.push(row_checksum_mismatch_report(
+                &definition.name,
+                Some(index_name.to_string()),
+                "index_row",
+                "projection_json",
+                error.message,
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn row_checksum_mismatch_report(
+    table: &str,
+    index: Option<String>,
+    kind: &str,
+    column: &str,
+    message: impl Into<String>,
+) -> RowChecksumMismatch {
+    RowChecksumMismatch {
+        table: table.to_string(),
+        index,
+        kind: kind.to_string(),
+        column: column.to_string(),
+        message: message.into(),
+    }
 }
 
 fn add_index_entries(
@@ -2064,6 +2353,87 @@ mod tests {
 
         remove_file_and_manifest(path);
         remove_file_and_manifest(backup);
+    }
+
+    #[test]
+    fn row_checksum_status_reports_configured_database() {
+        let path = temp_path("checksum-status");
+        let options = SqliteStorageOptions::new().with_row_checksums(RowChecksumMode::Crc32c);
+        {
+            let mut storage = SqliteStorage::open_with_options(&path, options).unwrap();
+            storage.create_table(table_with_gsi("Users")).unwrap();
+            storage
+                .put_item(
+                    "Users",
+                    Key::new(AttributeValue::S("user#1".to_string()), None),
+                    item_with_email("user#1", "Ada", "ada@example.test"),
+                )
+                .unwrap();
+        }
+
+        let report = row_checksum_status(&path).unwrap();
+        assert_eq!(report.row_checksums, "crc32c");
+        assert_eq!(report.tables, 1);
+        assert_eq!(report.base_rows, 1);
+        assert_eq!(report.index_rows, 1);
+        assert!(report.has_checksum_columns);
+
+        remove_file_and_manifest(path);
+    }
+
+    #[test]
+    fn row_checksum_verify_collects_base_and_index_mismatches() {
+        let path = temp_path("checksum-verify");
+        let options = SqliteStorageOptions::new().with_row_checksums(RowChecksumMode::Crc32c);
+        {
+            let mut storage = SqliteStorage::open_with_options(&path, options).unwrap();
+            storage.create_table(table_with_gsi("Users")).unwrap();
+            storage
+                .put_item(
+                    "Users",
+                    Key::new(AttributeValue::S("user#1".to_string()), None),
+                    item_with_email("user#1", "Ada", "ada@example.test"),
+                )
+                .unwrap();
+        }
+
+        let clean = verify_row_checksums(&path).unwrap();
+        assert_eq!(clean.row_checksums, "crc32c");
+        assert_eq!(clean.base_rows_verified, 1);
+        assert_eq!(clean.index_rows_verified, 1);
+        assert!(clean.mismatches.is_empty());
+
+        let conn = Connection::open(&path).unwrap();
+        let table_sql = quote_ident(&item_table_name("Users"));
+        conn.execute(
+            &format!("UPDATE {table_sql} SET item_json = ?1"),
+            params!["{\"corrupted\":true}"],
+        )
+        .unwrap();
+        let index_sql = quote_ident(&index_table_name("Users", "ByEmail"));
+        conn.execute(
+            &format!("UPDATE {index_sql} SET projection_json = ?1"),
+            params!["{\"corrupted\":true}"],
+        )
+        .unwrap();
+        drop(conn);
+
+        let report = verify_row_checksums(&path).unwrap();
+        assert_eq!(report.base_rows_verified, 1);
+        assert_eq!(report.index_rows_verified, 1);
+        assert_eq!(report.mismatches.len(), 2);
+        assert!(report.mismatches.iter().any(|mismatch| {
+            mismatch.kind == "base_row"
+                && mismatch.column == "item_json"
+                && mismatch.message.contains("row checksum mismatch")
+        }));
+        assert!(report.mismatches.iter().any(|mismatch| {
+            mismatch.kind == "index_row"
+                && mismatch.column == "projection_json"
+                && mismatch.message.contains("row checksum mismatch")
+        }));
+
+        remove_file_and_manifest(path);
     }
 
     #[test]
