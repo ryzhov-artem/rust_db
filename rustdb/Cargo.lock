@@ -1006,7 +1006,7 @@ dependencies = [
 
 [[package]]
 name = "rustdb-checksum"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "cc",
  "criterion",
@@ -1014,7 +1014,7 @@ dependencies = [
 
 [[package]]
 name = "rustdb-cli"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "clap",
  "rustdb-checksum",
@@ -1024,7 +1024,7 @@ dependencies = [
 
 [[package]]
 name = "rustdb-crypto"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "aes-gcm",
  "base64",
@@ -1036,7 +1036,7 @@ dependencies = [
 
 [[package]]
 name = "rustdb-engine"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "rustdb-observability",
  "rustdb-protocol",
@@ -1047,7 +1047,7 @@ dependencies = [
 
 [[package]]
 name = "rustdb-http"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "axum",
  "rustdb-checksum",
@@ -1065,7 +1065,7 @@ dependencies = [
 
 [[package]]
 name = "rustdb-observability"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1075,7 +1075,7 @@ dependencies = [
 
 [[package]]
 name = "rustdb-protocol"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "base64",
  "serde",
@@ -1084,7 +1084,7 @@ dependencies = [
 
 [[package]]
 name = "rustdb-server"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "rustdb-crypto",
  "rustdb-engine",
@@ -1100,7 +1100,7 @@ dependencies = [
 
 [[package]]
 name = "rustdb-storage"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "rustdb-observability",
  "rustdb-protocol",
@@ -1109,7 +1109,7 @@ dependencies = [
 
 [[package]]
 name = "rustdb-storage-memory"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "rustdb-protocol",
  "rustdb-storage",
@@ -1117,7 +1117,7 @@ dependencies = [
 
 [[package]]
 name = "rustdb-storage-sqlite"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "rusqlite",
  "rustdb-checksum",
