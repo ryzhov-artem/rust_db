@@ -4,6 +4,7 @@ members = [
     "crates/protocol",
     "crates/storage",
     "crates/storage-memory",
+    "crates/storage-postgres",
     "crates/storage-sqlite",
     "crates/engine",
     "crates/http",

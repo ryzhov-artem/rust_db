@@ -1,0 +1,15 @@
+[package]
+name = "rustdb-storage-postgres"
+version = "0.2.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+postgres = "0.19"
+rustdb-protocol = { path = "../protocol" }
+rustdb-storage = { path = "../storage" }
+serde_json = "1"
+
+[dev-dependencies]
+rustdb-storage = { path = "../storage", features = ["test-support"] }
