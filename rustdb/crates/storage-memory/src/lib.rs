@@ -2,16 +2,19 @@ use std::collections::BTreeMap;
 
 use rustdb_protocol::{
     AttributeMap, AttributeValue, DynamoNumber, ErrorKind, IndexProjection, Key, KeySchema,
-    ProtocolError, SecondaryIndexDefinition, TableDefinition,
+    ProtocolError, SecondaryIndexDefinition, StreamRecord, TableDefinition,
 };
 use rustdb_storage::{
-    OperationResult, ReadPage, SortKeyCondition, Storage, StorageResult, read_capacity,
-    write_capacity,
+    OperationResult, ReadPage, SortKeyCondition, Storage, StorageResult, StreamRecordDraft,
+    TtlConfig, read_capacity, write_capacity,
 };
 
 #[derive(Debug, Default)]
 pub struct MemoryStorage {
     tables: BTreeMap<String, MemoryTable>,
+    ttl: BTreeMap<String, TtlConfig>,
+    streams: Vec<StreamRecord>,
+    next_stream_sequence_number: u64,
 }
 
 #[derive(Debug)]
@@ -93,7 +96,12 @@ impl Storage for MemoryStorage {
     fn delete_table(&mut self, table_name: &str) -> StorageResult<TableDefinition> {
         self.tables
             .remove(table_name)
-            .map(|table| OperationResult::new(table.definition))
+            .map(|table| {
+                self.ttl.remove(table_name);
+                self.streams
+                    .retain(|record| record.table_name != table_name);
+                OperationResult::new(table.definition)
+            })
             .ok_or_else(|| table_not_found(table_name))
     }
 
@@ -206,7 +214,40 @@ impl Storage for MemoryStorage {
 
     fn reset_storage(&mut self) -> StorageResult<()> {
         self.tables.clear();
+        self.ttl.clear();
+        self.streams.clear();
+        self.next_stream_sequence_number = 0;
         Ok(OperationResult::new(()))
+    }
+
+    fn set_ttl_config(&mut self, table_name: &str, config: TtlConfig) -> StorageResult<()> {
+        self.table_metadata(table_name)?;
+        self.ttl.insert(table_name.to_string(), config);
+        Ok(OperationResult::new(()))
+    }
+
+    fn ttl_config(&self, table_name: &str) -> StorageResult<Option<TtlConfig>> {
+        self.table_metadata(table_name)?;
+        Ok(OperationResult::new(self.ttl.get(table_name).cloned()))
+    }
+
+    fn append_stream_record(&mut self, record: StreamRecordDraft) -> StorageResult<()> {
+        self.table_metadata(&record.table_name)?;
+        self.next_stream_sequence_number += 1;
+        self.streams
+            .push(record.into_record(self.next_stream_sequence_number));
+        Ok(OperationResult::new(()))
+    }
+
+    fn stream_records(&self, table_name: &str) -> StorageResult<Vec<StreamRecord>> {
+        self.table_metadata(table_name)?;
+        Ok(OperationResult::new(
+            self.streams
+                .iter()
+                .filter(|record| record.table_name == table_name)
+                .cloned()
+                .collect(),
+        ))
     }
 }
 

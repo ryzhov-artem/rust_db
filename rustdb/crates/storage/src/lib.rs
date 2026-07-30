@@ -1,7 +1,8 @@
 use std::path::Path;
 
 use rustdb_protocol::{
-    AttributeMap, AttributeValue, ConsumedCapacity, Key, ProtocolError, TableDefinition,
+    AttributeMap, AttributeValue, ConsumedCapacity, Key, ProtocolError, StreamEventName,
+    StreamRecord, TableDefinition,
 };
 
 #[cfg(any(test, feature = "test-support"))]
@@ -48,6 +49,38 @@ pub struct ReadPage {
     pub last_evaluated_key: Option<AttributeMap>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TtlConfig {
+    pub attribute_name: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamRecordDraft {
+    pub event_name: StreamEventName,
+    pub table_name: String,
+    pub keys: AttributeMap,
+    pub old_image: Option<AttributeMap>,
+    pub new_image: Option<AttributeMap>,
+}
+
+impl StreamRecordDraft {
+    pub fn into_record(self, sequence_number: u64) -> StreamRecord {
+        let sequence_number = sequence_number.to_string();
+        let approximate_creation_date_time = sequence_number.parse::<i64>().unwrap_or(i64::MAX);
+        StreamRecord {
+            event_id: sequence_number.clone(),
+            event_name: self.event_name,
+            table_name: self.table_name,
+            keys: self.keys,
+            old_image: self.old_image,
+            new_image: self.new_image,
+            sequence_number,
+            approximate_creation_date_time,
+        }
+    }
+}
+
 pub trait Storage {
     fn create_table(&mut self, definition: TableDefinition) -> StorageResult<()>;
     fn table_metadata(&self, table_name: &str) -> StorageResult<TableDefinition>;
@@ -85,6 +118,22 @@ pub trait Storage {
 
     fn restore_storage(&mut self, _path: &Path) -> StorageResult<()> {
         Err(unsupported_storage_utility("restore"))
+    }
+
+    fn set_ttl_config(&mut self, _table_name: &str, _config: TtlConfig) -> StorageResult<()> {
+        Err(unsupported_storage_utility("ttl"))
+    }
+
+    fn ttl_config(&self, _table_name: &str) -> StorageResult<Option<TtlConfig>> {
+        Err(unsupported_storage_utility("ttl"))
+    }
+
+    fn append_stream_record(&mut self, _record: StreamRecordDraft) -> StorageResult<()> {
+        Err(unsupported_storage_utility("stream"))
+    }
+
+    fn stream_records(&self, _table_name: &str) -> StorageResult<Vec<StreamRecord>> {
+        Err(unsupported_storage_utility("stream"))
     }
 }
 

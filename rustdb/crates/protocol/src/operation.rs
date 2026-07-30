@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::{AttributeMap, AttributeValue, ProtocolError, TableDefinition};
+use serde::{Deserialize, Serialize};
 
 const DYNAMODB_TARGET_PREFIX: &str = "DynamoDB_20120810.";
 const STREAMS_TARGET_PREFIX: &str = "DynamoDBStreams_20120810.";
@@ -258,13 +259,13 @@ pub enum ShardIteratorType {
     AfterSequenceNumber,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamRecordsResult {
     pub records: Vec<StreamRecord>,
     pub next_shard_iterator: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamRecord {
     pub event_id: String,
     pub event_name: StreamEventName,
@@ -276,7 +277,7 @@ pub struct StreamRecord {
     pub approximate_creation_date_time: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StreamEventName {
     Insert,
     Modify,

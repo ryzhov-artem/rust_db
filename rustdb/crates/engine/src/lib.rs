@@ -19,8 +19,6 @@ mod validation;
 #[derive(Debug)]
 pub struct Engine<S> {
     storage: S,
-    streams: streams::StreamState,
-    ttl: ttl::TtlState,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,11 +73,7 @@ where
     S: Storage,
 {
     pub fn new(storage: S) -> Self {
-        Self {
-            storage,
-            streams: streams::StreamState::default(),
-            ttl: ttl::TtlState::default(),
-        }
+        Self { storage }
     }
 
     pub fn storage(&self) -> &S {
@@ -91,8 +85,7 @@ where
     }
 
     pub fn sweep_ttl(&mut self, now_epoch_seconds: i64) -> Result<usize, ProtocolError> {
-        self.ttl
-            .sweep(&mut self.storage, &mut self.streams, now_epoch_seconds)
+        ttl::sweep(&mut self.storage, now_epoch_seconds)
     }
 
     pub fn execute(&mut self, request: Request) -> Response {
@@ -123,29 +116,23 @@ where
             Request::TransactGetItems(request) => {
                 batch::execute_transact_get(&self.storage, request)
             }
-            Request::ListStreams { table_name } => self
-                .streams
-                .list(&self.storage, table_name)
-                .unwrap_or_else(Response::Error),
-            Request::DescribeStream { stream_arn } => self
-                .streams
-                .describe(&self.storage, stream_arn)
-                .unwrap_or_else(Response::Error),
-            Request::GetShardIterator(request) => self
-                .streams
-                .shard_iterator(&self.storage, request)
-                .unwrap_or_else(Response::Error),
+            Request::ListStreams { table_name } => {
+                streams::list(&self.storage, table_name).unwrap_or_else(Response::Error)
+            }
+            Request::DescribeStream { stream_arn } => {
+                streams::describe(&self.storage, stream_arn).unwrap_or_else(Response::Error)
+            }
+            Request::GetShardIterator(request) => {
+                streams::shard_iterator(&self.storage, request).unwrap_or_else(Response::Error)
+            }
             Request::GetRecords {
                 shard_iterator,
                 limit,
-            } => self
-                .streams
-                .records(shard_iterator, limit)
+            } => streams::records(&self.storage, shard_iterator, limit)
                 .unwrap_or_else(Response::Error),
-            Request::DescribeTimeToLive { table_name } => self
-                .ttl
-                .describe(&self.storage, table_name)
-                .unwrap_or_else(Response::Error),
+            Request::DescribeTimeToLive { table_name } => {
+                ttl::describe(&self.storage, table_name).unwrap_or_else(Response::Error)
+            }
             Request::SnapshotDatabase { path } => {
                 utilities::snapshot_database(&self.storage, path).unwrap_or_else(Response::Error)
             }
@@ -205,10 +192,9 @@ where
             Request::TransactWriteItems(request) => {
                 batch::execute_transact_write(&mut self.storage, request)
             }
-            Request::UpdateTimeToLive(request) => self
-                .ttl
-                .update(&self.storage, request)
-                .unwrap_or_else(Response::Error),
+            Request::UpdateTimeToLive(request) => {
+                ttl::update(&mut self.storage, request).unwrap_or_else(Response::Error)
+            }
             Request::SweepTimeToLive { now_epoch_seconds } => self
                 .sweep_ttl(now_epoch_seconds)
                 .map(|count| {
@@ -220,21 +206,16 @@ where
                 })
                 .unwrap_or_else(Response::Error),
             Request::ResetDatabase => {
-                utilities::reset_database(&mut self.storage, &mut self.streams, &mut self.ttl)
-                    .unwrap_or_else(Response::Error)
+                utilities::reset_database(&mut self.storage).unwrap_or_else(Response::Error)
             }
             Request::SnapshotDatabase { path } => {
                 utilities::snapshot_database(&self.storage, path).unwrap_or_else(Response::Error)
             }
-            Request::RestoreSnapshot { path } => utilities::restore_snapshot(
-                &mut self.storage,
-                &mut self.streams,
-                &mut self.ttl,
-                path,
-            )
-            .unwrap_or_else(Response::Error),
+            Request::RestoreSnapshot { path } => {
+                utilities::restore_snapshot(&mut self.storage, path).unwrap_or_else(Response::Error)
+            }
             Request::SeedTable { table_name, items } => {
-                utilities::seed_table(&mut self.storage, &mut self.streams, table_name, items)
+                utilities::seed_table(&mut self.storage, table_name, items)
                     .unwrap_or_else(Response::Error)
             }
             request => access_mode_error(request, AccessMode::WriteExclusive),
@@ -265,7 +246,9 @@ where
         );
         if !matches!(response, Response::Error(_)) {
             let new_image = Some(context.item.clone());
-            self.record_change(context, new_image);
+            if let Err(error) = self.record_change(context, new_image) {
+                return Response::Error(error);
+            }
         }
         response
     }
@@ -293,7 +276,9 @@ where
             return_consumed_capacity,
         );
         if !matches!(response, Response::Error(_)) {
-            self.record_change(context, None);
+            if let Err(error) = self.record_change(context, None) {
+                return Response::Error(error);
+            }
         }
         response
     }
@@ -313,7 +298,9 @@ where
                 .get_item(&table_name, &key)
                 .map(|result| result.output)
                 .unwrap_or(None);
-            self.record_change(context, new_image);
+            if let Err(error) = self.record_change(context, new_image) {
+                return Response::Error(error);
+            }
         }
         response
     }
@@ -356,14 +343,19 @@ where
         })
     }
 
-    fn record_change(&mut self, context: ChangeContext, new_image: Option<AttributeMap>) {
-        self.streams.record_change(
+    fn record_change(
+        &mut self,
+        context: ChangeContext,
+        new_image: Option<AttributeMap>,
+    ) -> Result<(), ProtocolError> {
+        streams::record_change(
+            &mut self.storage,
             &context.table_name,
             &context.definition,
             &context.key,
             context.old_image,
             new_image,
-        );
+        )
     }
 }
 
