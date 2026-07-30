@@ -7,6 +7,7 @@ use rustdb_crypto::{LocalEncryptionKey, PayloadCrypto};
 use rustdb_engine::Engine;
 use rustdb_http::{CompatMode, HttpConfig, local_addr, serve, serve_serial};
 use rustdb_storage_memory::MemoryStorage;
+use rustdb_storage_postgres::PostgresStorage;
 use rustdb_storage_sqlite::SqliteStorage;
 use tokio::net::TcpListener;
 
@@ -55,9 +56,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
 }
 
 async fn serve_command(cli: Cli) -> Result<(), Box<dyn Error>> {
-    if cli.encryption_key_file.is_some() && cli.db_path.is_none() {
-        return Err("--encryption-key-file requires --db-path".into());
-    }
+    let resolved_storage = cli.resolve_storage()?;
 
     let addr = local_addr(&cli.host, cli.port)?;
     let listener = TcpListener::bind(addr).await?;
@@ -66,46 +65,88 @@ async fn serve_command(cli: Cli) -> Result<(), Box<dyn Error>> {
     let encryption = load_payload_crypto(cli.encryption_key_file.as_deref())?;
     let encryption_label = encryption.algorithm_name().unwrap_or("none").to_string();
 
-    if let Some(db_path) = cli.db_path.as_deref() {
-        println!(
-            "{}",
-            startup_banner(
-                actual_addr,
-                "sqlite",
-                cli.compat,
-                Some(db_path),
-                &encryption_label,
-            )
-        );
-        let storage = if encryption.is_encrypted() {
-            SqliteStorage::open_encrypted(db_path, encryption)?
-        } else {
-            SqliteStorage::open(db_path)?
-        };
-        let engine = Engine::new(storage);
-        tracing::info!(
-            %actual_addr,
-            compat = ?cli.compat,
-            db_path,
-            encryption = %encryption_label,
-            "rustdb-server listening with sqlite storage"
-        );
-        serve_serial(listener, engine, config).await?;
-    } else {
-        println!(
-            "{}",
-            startup_banner(actual_addr, "memory", cli.compat, None, &encryption_label)
-        );
-        let engine = Engine::new(MemoryStorage::new());
-        tracing::info!(
-            %actual_addr,
-            compat = ?cli.compat,
-            "rustdb-server listening with memory storage"
-        );
-        serve(listener, engine, config).await?;
+    match resolved_storage {
+        ResolvedStorage::Memory => {
+            println!(
+                "{}",
+                startup_banner(actual_addr, "memory", cli.compat, None, &encryption_label)
+            );
+            let engine = Engine::new(MemoryStorage::new());
+            tracing::info!(
+                %actual_addr,
+                compat = ?cli.compat,
+                "rustdb-server listening with memory storage"
+            );
+            serve(listener, engine, config).await?;
+        }
+        ResolvedStorage::Sqlite { db_path } => {
+            println!(
+                "{}",
+                startup_banner(
+                    actual_addr,
+                    "sqlite",
+                    cli.compat,
+                    Some(&db_path),
+                    &encryption_label,
+                )
+            );
+            let storage = if encryption.is_encrypted() {
+                SqliteStorage::open_encrypted(&db_path, encryption)?
+            } else {
+                SqliteStorage::open(&db_path)?
+            };
+            let engine = Engine::new(storage);
+            tracing::info!(
+                %actual_addr,
+                compat = ?cli.compat,
+                db_path,
+                encryption = %encryption_label,
+                "rustdb-server listening with sqlite storage"
+            );
+            serve_serial(listener, engine, config).await?;
+        }
+        ResolvedStorage::Postgres { postgres_url } => {
+            println!(
+                "{}",
+                startup_banner(actual_addr, "postgres", cli.compat, None, "none")
+            );
+            let storage = PostgresStorage::open(&postgres_url)?;
+            let engine = Engine::new(storage);
+            tracing::info!(
+                %actual_addr,
+                compat = ?cli.compat,
+                "rustdb-server listening with postgres storage"
+            );
+            serve_serial(listener, engine, config).await?;
+        }
     }
 
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StorageKind {
+    Memory,
+    Sqlite,
+    Postgres,
+}
+
+impl StorageKind {
+    fn from_name(value: &str) -> Option<Self> {
+        match value {
+            "memory" => Some(Self::Memory),
+            "sqlite" => Some(Self::Sqlite),
+            "postgres" | "postgresql" => Some(Self::Postgres),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ResolvedStorage {
+    Memory,
+    Sqlite { db_path: String },
+    Postgres { postgres_url: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,8 +154,10 @@ struct Cli {
     host: String,
     port: u16,
     compat: CompatMode,
+    storage: Option<StorageKind>,
     db_path: Option<String>,
     encryption_key_file: Option<String>,
+    postgres_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,6 +216,14 @@ impl Cli {
                         format!("Invalid --compat value {value:?}\n{}", help_text())
                     })?;
                 }
+                "--storage" => {
+                    let value = args
+                        .next()
+                        .ok_or_else(|| format!("--storage requires a value\n{}", help_text()))?;
+                    cli.storage = Some(StorageKind::from_name(&value).ok_or_else(|| {
+                        format!("Invalid --storage value {value:?}\n{}", help_text())
+                    })?);
+                }
                 "--db-path" => {
                     cli.db_path =
                         Some(args.next().ok_or_else(|| {
@@ -182,6 +233,11 @@ impl Cli {
                 "--encryption-key-file" => {
                     cli.encryption_key_file = Some(args.next().ok_or_else(|| {
                         format!("--encryption-key-file requires a value\n{}", help_text())
+                    })?);
+                }
+                "--postgres-url" => {
+                    cli.postgres_url = Some(args.next().ok_or_else(|| {
+                        format!("--postgres-url requires a value\n{}", help_text())
                     })?);
                 }
                 "--help" | "-h" => return Ok(Command::Help),
@@ -200,8 +256,68 @@ impl Default for Cli {
             host: "127.0.0.1".to_string(),
             port: 8002,
             compat: CompatMode::AwsSdk,
+            storage: None,
             db_path: None,
             encryption_key_file: None,
+            postgres_url: None,
+        }
+    }
+}
+
+impl Cli {
+    fn resolve_storage(&self) -> Result<ResolvedStorage, String> {
+        let kind = self.storage.unwrap_or_else(|| {
+            if self.db_path.is_some() {
+                StorageKind::Sqlite
+            } else if self.postgres_url.is_some() {
+                StorageKind::Postgres
+            } else {
+                StorageKind::Memory
+            }
+        });
+
+        match kind {
+            StorageKind::Memory => {
+                if self.db_path.is_some() {
+                    return Err("--db-path requires --storage sqlite".to_string());
+                }
+                if self.postgres_url.is_some() {
+                    return Err("--postgres-url requires --storage postgres".to_string());
+                }
+                if self.encryption_key_file.is_some() {
+                    return Err("--encryption-key-file requires --storage sqlite".to_string());
+                }
+                Ok(ResolvedStorage::Memory)
+            }
+            StorageKind::Sqlite => {
+                if self.postgres_url.is_some() {
+                    return Err("--postgres-url cannot be used with --storage sqlite".to_string());
+                }
+                let db_path = self
+                    .db_path
+                    .clone()
+                    .ok_or_else(|| "--storage sqlite requires --db-path".to_string())?;
+                Ok(ResolvedStorage::Sqlite { db_path })
+            }
+            StorageKind::Postgres => {
+                if self.db_path.is_some() {
+                    return Err("--db-path cannot be used with --storage postgres".to_string());
+                }
+                if self.encryption_key_file.is_some() {
+                    return Err(
+                        "--encryption-key-file cannot be used with --storage postgres".to_string(),
+                    );
+                }
+                let postgres_url = self
+                    .postgres_url
+                    .clone()
+                    .or_else(|| env::var("RUSTDB_POSTGRES_URL").ok())
+                    .ok_or_else(|| {
+                        "--storage postgres requires --postgres-url or RUSTDB_POSTGRES_URL"
+                            .to_string()
+                    })?;
+                Ok(ResolvedStorage::Postgres { postgres_url })
+            }
         }
     }
 }
@@ -223,8 +339,9 @@ Repository: {REPOSITORY_URL}
 Website:    {WEBSITE_URL}
 
 Usage:
-  rustdb-server [serve] [--host 127.0.0.1] [--port 8002] [--compat aws-sdk|fast-tests] [--db-path data.sqlite]
-                         [--encryption-key-file rustdb.key]
+  rustdb-server [serve] [--host 127.0.0.1] [--port 8002] [--compat aws-sdk|fast-tests]
+                         [--storage memory|sqlite|postgres] [--db-path data.sqlite]
+                         [--postgres-url postgres://...] [--encryption-key-file rustdb.key]
   rustdb-server --help
   rustdb-server --version
 
@@ -237,7 +354,10 @@ Options:
   --host      Bind host, default 127.0.0.1
   --port      Bind port, default 8002
   --compat    Compatibility mode: aws-sdk or fast-tests
+  --storage   Storage backend: memory, sqlite, or postgres
   --db-path   Use persistent SQLite storage instead of memory
+  --postgres-url
+              Use persistent Postgres storage; may also be set with RUSTDB_POSTGRES_URL
   --encryption-key-file
               Use local SQLite payload encryption with a RustDB key file
 ",
@@ -317,8 +437,10 @@ mod tests {
                 host: "127.0.0.1".to_string(),
                 port: 8002,
                 compat: CompatMode::FastTests,
+                storage: None,
                 db_path: Some("data.sqlite".to_string()),
                 encryption_key_file: Some("rustdb.key".to_string()),
+                postgres_url: None,
             })
         );
     }
@@ -331,9 +453,91 @@ mod tests {
                 host: "127.0.0.1".to_string(),
                 port: 8002,
                 compat: CompatMode::AwsSdk,
+                storage: None,
                 db_path: None,
                 encryption_key_file: None,
+                postgres_url: None,
             })
+        );
+    }
+
+    #[test]
+    fn parses_explicit_postgres_storage() {
+        let command = Command::parse([
+            "serve".to_string(),
+            "--storage".to_string(),
+            "postgres".to_string(),
+            "--postgres-url".to_string(),
+            "postgres://localhost/rustdb".to_string(),
+        ])
+        .unwrap();
+
+        let Command::Serve(cli) = command else {
+            panic!("expected serve command");
+        };
+        assert_eq!(cli.storage, Some(StorageKind::Postgres));
+        assert_eq!(
+            cli.resolve_storage().unwrap(),
+            ResolvedStorage::Postgres {
+                postgres_url: "postgres://localhost/rustdb".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn db_path_without_storage_still_selects_sqlite() {
+        let command = Command::parse([
+            "serve".to_string(),
+            "--db-path".to_string(),
+            "data.sqlite".to_string(),
+        ])
+        .unwrap();
+
+        let Command::Serve(cli) = command else {
+            panic!("expected serve command");
+        };
+        assert_eq!(
+            cli.resolve_storage().unwrap(),
+            ResolvedStorage::Sqlite {
+                db_path: "data.sqlite".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_storage_flag_combinations() {
+        let command = Command::parse([
+            "serve".to_string(),
+            "--storage".to_string(),
+            "postgres".to_string(),
+            "--db-path".to_string(),
+            "data.sqlite".to_string(),
+            "--postgres-url".to_string(),
+            "postgres://localhost/rustdb".to_string(),
+        ])
+        .unwrap();
+        let Command::Serve(cli) = command else {
+            panic!("expected serve command");
+        };
+        assert!(cli.resolve_storage().unwrap_err().contains("--db-path"));
+
+        let command = Command::parse([
+            "serve".to_string(),
+            "--storage".to_string(),
+            "postgres".to_string(),
+            "--encryption-key-file".to_string(),
+            "rustdb.key".to_string(),
+            "--postgres-url".to_string(),
+            "postgres://localhost/rustdb".to_string(),
+        ])
+        .unwrap();
+        let Command::Serve(cli) = command else {
+            panic!("expected serve command");
+        };
+        assert!(
+            cli.resolve_storage()
+                .unwrap_err()
+                .contains("--encryption-key-file")
         );
     }
 
@@ -361,6 +565,8 @@ mod tests {
         assert!(help.contains(REPOSITORY_URL));
         assert!(help.contains(WEBSITE_URL));
         assert!(help.contains("rustdb-server --version"));
+        assert!(help.contains("--storage"));
+        assert!(help.contains("--postgres-url"));
         assert!(help.contains("--encryption-key-file"));
 
         let version = version_text();
