@@ -20,6 +20,7 @@ rustdb-crypto = { path = "rustdb/crates/crypto" }
 rustdb-engine = { path = "rustdb/crates/engine" }
 rustdb-http = { path = "rustdb/crates/http" }
 rustdb-storage-memory = { path = "rustdb/crates/storage-memory" }
+rustdb-storage-postgres = { path = "rustdb/crates/storage-postgres" }
 rustdb-storage-sqlite = { path = "rustdb/crates/storage-sqlite" }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tracing = "0.1"

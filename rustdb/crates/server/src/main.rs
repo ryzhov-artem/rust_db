@@ -110,7 +110,8 @@ async fn serve_command(cli: Cli) -> Result<(), Box<dyn Error>> {
                 "{}",
                 startup_banner(actual_addr, "postgres", cli.compat, None, "none")
             );
-            let storage = PostgresStorage::open(&postgres_url)?;
+            let storage =
+                tokio::task::spawn_blocking(move || PostgresStorage::open(&postgres_url)).await??;
             let engine = Engine::new(storage);
             tracing::info!(
                 %actual_addr,

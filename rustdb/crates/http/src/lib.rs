@@ -233,7 +233,15 @@ where
         Err(error) => return error_response(error),
     };
 
-    let response = state.engine.lock().await.execute(request);
+    let engine = Arc::clone(&state.engine);
+    let response =
+        match tokio::task::spawn_blocking(move || engine.blocking_lock().execute(request)).await {
+            Ok(response) => response,
+            Err(error) => rustdb_protocol::Response::Error(ProtocolError::new(
+                ErrorKind::InternalServerError,
+                format!("Storage execution task failed: {error}"),
+            )),
+        };
 
     match response {
         rustdb_protocol::Response::Error(error) => error_response(error),
@@ -1038,6 +1046,19 @@ mod tests {
         server.abort();
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn serial_storage_requests_run_on_blocking_thread() {
+        let (addr, server) =
+            spawn_serial_server_with_storage(RuntimeStartingStorage, HttpConfig::fast_tests())
+                .await;
+
+        let response = post(&addr, "ListTables", "{}", DYNAMODB_JSON_CONTENT_TYPE, false).await;
+        assert_eq!(response.status, 200);
+        assert_eq!(response.json()["TableNames"], json!([]));
+
+        server.abort();
+    }
+
     async fn spawn_server(config: HttpConfig) -> (SocketAddr, JoinHandle<()>) {
         spawn_server_with_storage(MemoryStorage::new(), config).await
     }
@@ -1054,6 +1075,22 @@ mod tests {
         let engine = Engine::new(storage);
         let server = tokio::spawn(async move {
             serve(listener, engine, config).await.unwrap();
+        });
+        (addr, server)
+    }
+
+    async fn spawn_serial_server_with_storage<S>(
+        storage: S,
+        config: HttpConfig,
+    ) -> (SocketAddr, JoinHandle<()>)
+    where
+        S: Storage + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let engine = Engine::new(storage);
+        let server = tokio::spawn(async move {
+            serve_serial(listener, engine, config).await.unwrap();
         });
         (addr, server)
     }
@@ -1443,6 +1480,88 @@ mod tests {
 
         fn append_stream_record(&mut self, _record: StreamRecordDraft) -> StorageResult<()> {
             Ok(OperationResult::new(()))
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct RuntimeStartingStorage;
+
+    impl RuntimeStartingStorage {
+        fn unsupported<T>(&self, operation: &str) -> StorageResult<T> {
+            Err(ProtocolError::new(
+                ErrorKind::ValidationException,
+                format!("{operation} is not supported by test storage"),
+            ))
+        }
+
+        fn assert_runtime_start_allowed(&self) {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(async {});
+        }
+    }
+
+    impl Storage for RuntimeStartingStorage {
+        fn create_table(&mut self, _definition: TableDefinition) -> StorageResult<()> {
+            self.unsupported("create_table")
+        }
+
+        fn table_metadata(&self, _table_name: &str) -> StorageResult<TableDefinition> {
+            self.unsupported("table_metadata")
+        }
+
+        fn list_tables(&self) -> StorageResult<Vec<String>> {
+            self.assert_runtime_start_allowed();
+            Ok(OperationResult::new(Vec::new()))
+        }
+
+        fn delete_table(&mut self, _table_name: &str) -> StorageResult<TableDefinition> {
+            self.unsupported("delete_table")
+        }
+
+        fn put_item(
+            &mut self,
+            _table_name: &str,
+            _key: Key,
+            _item: AttributeMap,
+        ) -> StorageResult<()> {
+            self.unsupported("put_item")
+        }
+
+        fn get_item(&self, _table_name: &str, _key: &Key) -> StorageResult<Option<AttributeMap>> {
+            self.unsupported("get_item")
+        }
+
+        fn delete_item(
+            &mut self,
+            _table_name: &str,
+            _key: &Key,
+        ) -> StorageResult<Option<AttributeMap>> {
+            self.unsupported("delete_item")
+        }
+
+        fn scan(
+            &self,
+            _table_name: &str,
+            _index_name: Option<&str>,
+            _exclusive_start_key: Option<&Key>,
+            _limit: Option<usize>,
+        ) -> StorageResult<ReadPage> {
+            self.unsupported("scan")
+        }
+
+        fn query(
+            &self,
+            _table_name: &str,
+            _index_name: Option<&str>,
+            _partition: &AttributeValue,
+            _sort_condition: Option<&SortKeyCondition>,
+            _scan_index_forward: bool,
+            _exclusive_start_key: Option<&Key>,
+            _limit: Option<usize>,
+        ) -> StorageResult<ReadPage> {
+            self.unsupported("query")
         }
     }
 }
