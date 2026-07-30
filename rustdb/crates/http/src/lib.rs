@@ -391,11 +391,14 @@ mod tests {
         AttributeMap, AttributeValue, ErrorKind, Key, KeySchema, KeyType, ProtocolError,
         TableDefinition,
     };
-    use rustdb_storage::{OperationResult, ReadPage, SortKeyCondition, Storage, StorageResult};
+    use rustdb_storage::{
+        OperationResult, ReadPage, SortKeyCondition, Storage, StorageResult, StreamRecordDraft,
+    };
     use rustdb_storage_memory::MemoryStorage;
     use serde_json::{Value, json};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
+    use tokio::sync::Notify;
     use tokio::task::JoinHandle;
     use tokio::time::{Duration, timeout};
 
@@ -990,10 +993,10 @@ mod tests {
         let get_body = json!({"TableName": "Users", "Key": {"pk": {"S": "user#1"}}}).to_string();
 
         let put = tokio::spawn({
-            let addr = addr;
+            let put_addr = addr;
             async move {
                 post(
-                    &addr,
+                    &put_addr,
                     "PutItem",
                     &put_body,
                     DYNAMODB_JSON_CONTENT_TYPE,
@@ -1003,19 +1006,15 @@ mod tests {
             }
         });
 
-        timeout(Duration::from_secs(2), async {
-            while !observed.write_active.load(Ordering::SeqCst) {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
+        timeout(Duration::from_secs(10), observed.write_started.notified())
+            .await
+            .unwrap();
 
         let get = tokio::spawn({
-            let addr = addr;
+            let get_addr = addr;
             async move {
                 post(
-                    &addr,
+                    &get_addr,
                     "GetItem",
                     &get_body,
                     DYNAMODB_JSON_CONTENT_TYPE,
@@ -1317,6 +1316,7 @@ mod tests {
         write_active: AtomicBool,
         release_write: AtomicBool,
         read_entered_during_write: AtomicBool,
+        write_started: Notify,
     }
 
     impl WriteBlockingStorage {
@@ -1366,9 +1366,10 @@ mod tests {
             _item: AttributeMap,
         ) -> StorageResult<()> {
             self.observed.write_active.store(true, Ordering::SeqCst);
+            self.observed.write_started.notify_one();
             let started = Instant::now();
             while !self.observed.release_write.load(Ordering::SeqCst)
-                && started.elapsed() < StdDuration::from_secs(2)
+                && started.elapsed() < StdDuration::from_secs(30)
             {
                 std::thread::sleep(StdDuration::from_millis(5));
             }
@@ -1438,6 +1439,10 @@ mod tests {
 
         fn restore_storage(&mut self, _path: &Path) -> StorageResult<()> {
             self.unsupported("restore_storage")
+        }
+
+        fn append_stream_record(&mut self, _record: StreamRecordDraft) -> StorageResult<()> {
+            Ok(OperationResult::new(()))
         }
     }
 }

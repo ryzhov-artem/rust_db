@@ -4,11 +4,11 @@ use rusqlite::{Connection, OptionalExtension, params};
 use rustdb_crypto::{EncryptionProvider, PayloadCrypto};
 use rustdb_protocol::{
     AttributeMap, AttributeValue, DynamoNumber, ErrorKind, IndexProjection, Key, KeySchema,
-    ProtocolError, SecondaryIndexDefinition, TableDefinition,
+    ProtocolError, SecondaryIndexDefinition, StreamRecord, TableDefinition,
 };
 use rustdb_storage::{
-    OperationResult, ReadPage, SortKeyCondition, Storage, StorageResult, read_capacity,
-    write_capacity,
+    OperationResult, ReadPage, SortKeyCondition, Storage, StorageResult, StreamRecordDraft,
+    TtlConfig, read_capacity, write_capacity,
 };
 
 const SCHEMA_VERSION: &str = "1";
@@ -74,6 +74,12 @@ impl SqliteStorage {
             }
             self.conn
                 .execute("DELETE FROM _tables", [])
+                .map_err(sqlite_error)?;
+            self.conn
+                .execute("DELETE FROM _ttl", [])
+                .map_err(sqlite_error)?;
+            self.conn
+                .execute("DELETE FROM _stream_records", [])
                 .map_err(sqlite_error)?;
             Ok(())
         })();
@@ -153,6 +159,16 @@ fn initialize_connection(conn: &Connection) -> Result<(), ProtocolError> {
              CREATE TABLE IF NOT EXISTS _tables(
                  table_name TEXT PRIMARY KEY,
                  metadata_json TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS _ttl(
+                 table_name TEXT PRIMARY KEY,
+                 attribute_name TEXT NOT NULL,
+                 enabled INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS _stream_records(
+                 sequence_number INTEGER PRIMARY KEY,
+                 table_name TEXT NOT NULL,
+                 record_json TEXT NOT NULL
              );",
     )
     .map_err(sqlite_error)?;
@@ -317,6 +333,7 @@ impl Storage for SqliteStorage {
                     params![table_name],
                 )
                 .map_err(sqlite_error)?;
+            delete_runtime_state(&self.conn, table_name)?;
             Ok(OperationResult::new(definition))
         })();
         finish_transaction(&self.conn, result)
@@ -488,6 +505,85 @@ impl Storage for SqliteStorage {
         self.restore_from_path(path)?;
         Ok(OperationResult::new(()))
     }
+
+    fn set_ttl_config(&mut self, table_name: &str, config: TtlConfig) -> StorageResult<()> {
+        self.table_metadata(table_name)?;
+        self.conn
+            .execute(
+                "INSERT INTO _ttl(table_name, attribute_name, enabled)
+                 VALUES(?1, ?2, ?3)
+                 ON CONFLICT(table_name) DO UPDATE SET
+                 attribute_name = excluded.attribute_name,
+                 enabled = excluded.enabled",
+                params![
+                    table_name,
+                    config.attribute_name,
+                    if config.enabled { 1_i64 } else { 0_i64 }
+                ],
+            )
+            .map_err(sqlite_error)?;
+        Ok(OperationResult::new(()))
+    }
+
+    fn ttl_config(&self, table_name: &str) -> StorageResult<Option<TtlConfig>> {
+        self.table_metadata(table_name)?;
+        let config = self
+            .conn
+            .query_row(
+                "SELECT attribute_name, enabled FROM _ttl WHERE table_name = ?1",
+                params![table_name],
+                |row| {
+                    Ok(TtlConfig {
+                        attribute_name: row.get(0)?,
+                        enabled: row.get::<_, i64>(1)? != 0,
+                    })
+                },
+            )
+            .optional()
+            .map_err(sqlite_error)?;
+        Ok(OperationResult::new(config))
+    }
+
+    fn append_stream_record(&mut self, record: StreamRecordDraft) -> StorageResult<()> {
+        self.table_metadata(&record.table_name)?;
+        let next_sequence = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(sequence_number), 0) + 1 FROM _stream_records",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(sqlite_error)? as u64;
+        let record = record.into_record(next_sequence);
+        let record_json = serde_json::to_string(&record).map_err(serde_error)?;
+        self.conn
+            .execute(
+                "INSERT INTO _stream_records(sequence_number, table_name, record_json)
+                 VALUES(?1, ?2, ?3)",
+                params![next_sequence as i64, record.table_name, record_json],
+            )
+            .map_err(sqlite_error)?;
+        Ok(OperationResult::new(()))
+    }
+
+    fn stream_records(&self, table_name: &str) -> StorageResult<Vec<StreamRecord>> {
+        self.table_metadata(table_name)?;
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT record_json FROM _stream_records
+                 WHERE table_name = ?1 ORDER BY sequence_number",
+            )
+            .map_err(sqlite_error)?;
+        let rows = stmt
+            .query_map(params![table_name], |row| row.get::<_, String>(0))
+            .map_err(sqlite_error)?;
+        let mut records = Vec::new();
+        for row in rows {
+            records.push(serde_json::from_str(&row.map_err(sqlite_error)?).map_err(serde_error)?);
+        }
+        Ok(OperationResult::new(records))
+    }
 }
 
 fn table_exists(conn: &Connection, table_name: &str) -> Result<bool, ProtocolError> {
@@ -551,6 +647,20 @@ fn drop_physical_tables(
     let table_sql = quote_ident(&item_table_name(&definition.name));
     conn.execute_batch(&format!("DROP TABLE IF EXISTS {table_sql};"))
         .map_err(sqlite_error)?;
+    Ok(())
+}
+
+fn delete_runtime_state(conn: &Connection, table_name: &str) -> Result<(), ProtocolError> {
+    conn.execute(
+        "DELETE FROM _ttl WHERE table_name = ?1",
+        params![table_name],
+    )
+    .map_err(sqlite_error)?;
+    conn.execute(
+        "DELETE FROM _stream_records WHERE table_name = ?1",
+        params![table_name],
+    )
+    .map_err(sqlite_error)?;
     Ok(())
 }
 
@@ -1266,6 +1376,48 @@ mod tests {
             .output
             .unwrap();
         assert_eq!(item["name"], AttributeValue::S("Ada".to_string()));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn runtime_state_persists_across_reopen() {
+        let path = temp_path("runtime");
+        {
+            let mut storage = SqliteStorage::open(&path).unwrap();
+            storage.create_table(table("Users")).unwrap();
+            storage
+                .set_ttl_config(
+                    "Users",
+                    TtlConfig {
+                        attribute_name: "expires_at".to_string(),
+                        enabled: true,
+                    },
+                )
+                .unwrap();
+            storage
+                .append_stream_record(StreamRecordDraft {
+                    event_name: rustdb_protocol::StreamEventName::Insert,
+                    table_name: "Users".to_string(),
+                    keys: [("pk".to_string(), AttributeValue::S("user#1".to_string()))]
+                        .into_iter()
+                        .collect(),
+                    old_image: None,
+                    new_image: Some(item("user#1", "Ada")),
+                })
+                .unwrap();
+        }
+
+        let storage = SqliteStorage::open(&path).unwrap();
+        assert_eq!(
+            storage.ttl_config("Users").unwrap().output,
+            Some(TtlConfig {
+                attribute_name: "expires_at".to_string(),
+                enabled: true,
+            })
+        );
+        let records = storage.stream_records("Users").unwrap().output;
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].sequence_number, "1");
         let _ = std::fs::remove_file(path);
     }
 

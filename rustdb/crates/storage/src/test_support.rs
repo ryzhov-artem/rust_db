@@ -2,10 +2,10 @@ use std::collections::BTreeMap;
 
 use rustdb_protocol::{
     AttributeMap, AttributeValue, IndexKind, IndexProjection, Key, KeySchema, KeyType,
-    SecondaryIndexDefinition, TableDefinition,
+    SecondaryIndexDefinition, StreamEventName, TableDefinition,
 };
 
-use crate::{SortKeyCondition, Storage};
+use crate::{SortKeyCondition, Storage, StreamRecordDraft, TtlConfig};
 
 pub fn run_storage_contract<S>(storage: &mut S)
 where
@@ -14,6 +14,7 @@ where
     table_lifecycle(storage);
     item_round_trip_and_pagination(storage);
     secondary_indexes_follow_writes(storage);
+    runtime_state_follows_tables(storage);
 }
 
 fn table_lifecycle<S>(storage: &mut S)
@@ -222,6 +223,50 @@ where
         .unwrap()
         .output;
     assert_eq!(new_email.items.len(), 0);
+}
+
+fn runtime_state_follows_tables<S>(storage: &mut S)
+where
+    S: Storage,
+{
+    storage.create_table(table_with_sort("Runtime")).unwrap();
+    storage
+        .set_ttl_config(
+            "Runtime",
+            TtlConfig {
+                attribute_name: "expires_at".to_string(),
+                enabled: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        storage.ttl_config("Runtime").unwrap().output,
+        Some(TtlConfig {
+            attribute_name: "expires_at".to_string(),
+            enabled: true,
+        })
+    );
+
+    let keys = item([
+        ("pk", AttributeValue::S("user#1".to_string())),
+        ("sk", AttributeValue::N("1".to_string())),
+    ]);
+    storage
+        .append_stream_record(StreamRecordDraft {
+            event_name: StreamEventName::Insert,
+            table_name: "Runtime".to_string(),
+            keys,
+            old_image: None,
+            new_image: Some(item([("name", AttributeValue::S("Ada".to_string()))])),
+        })
+        .unwrap();
+    let records = storage.stream_records("Runtime").unwrap().output;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].sequence_number, "1");
+
+    storage.delete_table("Runtime").unwrap();
+    assert!(storage.ttl_config("Runtime").is_err());
+    assert!(storage.stream_records("Runtime").is_err());
 }
 
 fn table_with_sort(name: &str) -> TableDefinition {
