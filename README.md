@@ -29,6 +29,8 @@ to be investigated.
   requests.
 - In-memory storage backend, used by default.
 - SQLite storage backend enabled with `--db-path`.
+- Postgres storage backend enabled with `--storage postgres` and
+  `--postgres-url` or `RUSTDB_POSTGRES_URL`.
 - Table lifecycle operations: `CreateTable`, `DescribeTable`, `ListTables`,
   and `DeleteTable`.
 - Item operations: `PutItem`, `GetItem`, `DeleteItem`, and `UpdateItem`.
@@ -43,7 +45,7 @@ to be investigated.
   `TransactGetItems`, and `TransactWriteItems`.
 - Local TTL utilities: `UpdateTimeToLive`, `DescribeTimeToLive`, and
   deterministic `SweepTimeToLive`.
-- Local single-shard stream utilities backed by in-process state:
+- Local single-shard stream utilities backed by storage state:
   `ListStreams`, `DescribeStream`, `GetShardIterator`, and `GetRecords`.
 - Consumed-capacity response fields based on local item-size estimates.
 
@@ -71,6 +73,14 @@ Use persistent SQLite storage:
 
 ```bash
 rustdb-server serve --db-path data/rustdb.sqlite
+```
+
+Use persistent Postgres storage:
+
+```bash
+rustdb-server serve \
+  --storage postgres \
+  --postgres-url postgres://user:password@localhost:5432/rustdb
 ```
 
 Check the health endpoint:
@@ -131,14 +141,14 @@ main().catch((error) => {
 The request path is:
 
 ```text
-HTTP adapter -> protocol DTOs -> typed Request enum -> engine semantics -> storage trait -> memory/SQLite backend
+HTTP adapter -> protocol DTOs -> typed Request enum -> engine semantics -> storage trait -> memory/SQLite/Postgres backend
 ```
 
 The HTTP adapter validates local request shape, accepts DynamoDB-style JSON, and
 routes by `X-Amz-Target`. Protocol DTOs decode AWS-shaped JSON into typed Rust
 requests. The engine applies the implemented validation and operation
-semantics. Storage is accessed through a trait, with memory and SQLite
-implementations behind it.
+semantics. Storage is accessed through a trait, with memory, SQLite, and
+Postgres implementations behind it.
 
 ## Workspace layout
 
@@ -151,6 +161,7 @@ test tooling lives at the repository root:
   shared storage types.
 - `crates/storage-memory` - deterministic in-memory backend.
 - `crates/storage-sqlite` - persistent SQLite backend.
+- `crates/storage-postgres` - persistent single-node Postgres backend.
 - `crates/engine` - implemented table, item, query, scan, expression, batch,
   transaction, stream, TTL, and utility semantics.
 - `crates/http` - Axum HTTP adapter and compatibility modes.
@@ -176,6 +187,19 @@ SQLite stores table metadata, canonical encoded keys, item JSON, and secondary
 index rows. RustDB validation rules remain in the protocol and engine layers,
 not in SQLite-specific code.
 
+Postgres storage is enabled with `--storage postgres`:
+
+```bash
+rustdb-server serve \
+  --storage postgres \
+  --postgres-url postgres://user:password@localhost:5432/rustdb
+```
+
+The backend uses one RustDB-owned schema, `rustdb` by default, and stores table
+metadata, canonical encoded keys, item JSON, secondary index rows, TTL config,
+and stream records in generic tables. It is a single-node backend; sharding and
+replication are not implemented.
+
 ## Compatibility notes
 
 - In `aws-sdk` mode, RustDB accepts the AWS SDK request shape and validates the
@@ -200,6 +224,13 @@ cd rustdb
 cargo fmt
 cargo test
 cargo clippy --workspace --all-targets
+```
+
+Postgres backend tests are opt-in:
+
+```bash
+RUSTDB_POSTGRES_URL=postgres://user:password@localhost:5432/rustdb \
+  cargo test -p rustdb-storage-postgres
 ```
 
 Run the server from source:
@@ -229,6 +260,9 @@ The smoke project defaults to `http://127.0.0.1:8002`. Override it with
 - PartiQL / `ExecuteStatement`.
 - More exact capacity, throttling, and validation-order behavior.
 - SQLite concurrency improvements.
+- Postgres operational hardening and connection pooling.
+- Table/partition routing and replication after single-node backends are
+  stable.
 - More documentation and application examples.
 
 ## License
