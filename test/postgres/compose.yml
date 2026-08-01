@@ -1,0 +1,20 @@
+services:
+  postgres:
+    image: postgres:17
+    container_name: rustdb-postgres-test
+    environment:
+      POSTGRES_DB: rustdb
+      POSTGRES_USER: rustdb
+      POSTGRES_PASSWORD: rustdb
+    ports:
+      - "127.0.0.1:55432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rustdb -d rustdb"]
+      interval: 2s
+      timeout: 5s
+      retries: 15
+    volumes:
+      - rustdb-postgres-data:/var/lib/postgresql/data
+
+volumes:
+  rustdb-postgres-data:

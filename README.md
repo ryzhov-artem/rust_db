@@ -233,6 +233,17 @@ RUSTDB_POSTGRES_URL=postgres://user:password@localhost:5432/rustdb \
   cargo test -p rustdb-storage-postgres
 ```
 
+For a local Postgres test database:
+
+```bash
+docker compose -f test/postgres/compose.yml up -d
+
+cd rustdb
+RUSTDB_POSTGRES_URL=postgres://rustdb:rustdb@127.0.0.1:55432/rustdb \
+  CARGO_INCREMENTAL=0 \
+  cargo test -p rustdb-storage-postgres --locked -- --test-threads=1 --nocapture
+```
+
 Run the server from source:
 
 ```bash
@@ -253,6 +264,17 @@ npm run test:batch-transactions
 
 The smoke project defaults to `http://127.0.0.1:8002`. Override it with
 `DYNAMODB_ENDPOINT` when comparing other local targets.
+
+To run the conformance subset against a Postgres-backed RustDB server:
+
+```bash
+STORAGE=postgres \
+RUSTDB_POSTGRES_URL=postgres://rustdb:rustdb@127.0.0.1:55432/rustdb \
+scripts/start-rustdb.sh
+
+cd node_projects/aws-sdk-smoke
+RUSTDB_ENDPOINT=http://127.0.0.1:8002 npm run conformance:rustdb
+```
 
 ## Roadmap
 

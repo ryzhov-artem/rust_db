@@ -11,6 +11,8 @@ use rustdb_storage::{
 };
 
 const DEFAULT_SCHEMA: &str = "rustdb";
+const SCHEMA_VERSION: &str = "1";
+const STREAM_SEQUENCE: &str = "_stream_sequence";
 
 pub struct PostgresStorage {
     client: Mutex<Client>,
@@ -276,18 +278,28 @@ impl Storage for PostgresStorage {
 
     fn reset_storage(&mut self) -> StorageResult<()> {
         let mut client = self.client()?;
-        for table in [
-            "_index_entries",
-            "_items",
-            "_ttl",
-            "_stream_records",
-            "_tables",
-        ] {
+        client.batch_execute("BEGIN").map_err(postgres_error)?;
+        let result = (|| {
+            for table in [
+                "_index_entries",
+                "_items",
+                "_ttl",
+                "_stream_records",
+                "_tables",
+            ] {
+                client
+                    .execute(&format!("DELETE FROM {}", self.table(table)), &[])
+                    .map_err(postgres_error)?;
+            }
             client
-                .execute(&format!("DELETE FROM {}", self.table(table)), &[])
+                .batch_execute(&format!(
+                    "ALTER SEQUENCE {} RESTART WITH 1",
+                    self.table(STREAM_SEQUENCE)
+                ))
                 .map_err(postgres_error)?;
-        }
-        Ok(OperationResult::new(()))
+            Ok(OperationResult::new(()))
+        })();
+        finish_transaction(&mut client, result)
     }
 
     fn set_ttl_config(&mut self, table_name: &str, config: TtlConfig) -> StorageResult<()> {
@@ -331,12 +343,10 @@ impl Storage for PostgresStorage {
         self.table_metadata(&record.table_name)?;
         let mut client = self.client()?;
         let table = self.table("_stream_records");
+        let sequence = self.table(STREAM_SEQUENCE);
         let row = client
             .query_one(
-                &format!(
-                    "SELECT COALESCE(MAX(sequence_number), 0) + 1 FROM {}",
-                    table
-                ),
+                &format!("SELECT nextval({}::regclass)", quote_literal(&sequence)),
                 &[],
             )
             .map_err(postgres_error)?;
@@ -386,6 +396,11 @@ fn initialize_schema(client: &mut Client, schema: &str) -> Result<(), ProtocolEr
                  key TEXT PRIMARY KEY,
                  value TEXT NOT NULL
              );
+             CREATE SEQUENCE IF NOT EXISTS {schema_sql}.{STREAM_SEQUENCE}
+                 AS BIGINT
+                 START WITH 1
+                 MINVALUE 1
+                 NO CYCLE;
              CREATE TABLE IF NOT EXISTS {schema_sql}._tables(
                  table_name TEXT PRIMARY KEY,
                  metadata_json TEXT NOT NULL
@@ -430,12 +445,25 @@ fn initialize_schema(client: &mut Client, schema: &str) -> Result<(), ProtocolEr
         .execute(
             &format!(
                 "INSERT INTO {schema_sql}._config(key, value)
-                 VALUES('schema_version', '1')
-                 ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value"
+                 VALUES('schema_version', $1)
+                 ON CONFLICT(key) DO NOTHING"
             ),
+            &[&SCHEMA_VERSION],
+        )
+        .map_err(postgres_error)?;
+    let row = client
+        .query_one(
+            &format!("SELECT value FROM {schema_sql}._config WHERE key = 'schema_version'"),
             &[],
         )
         .map_err(postgres_error)?;
+    let version: String = row.get(0);
+    if version != SCHEMA_VERSION {
+        return Err(ProtocolError::new(
+            ErrorKind::InternalServerError,
+            format!("Unsupported Postgres schema version {version}; expected {SCHEMA_VERSION}"),
+        ));
+    }
     Ok(())
 }
 
@@ -933,6 +961,10 @@ fn quote_ident(identifier: &str) -> String {
     format!("\"{}\"", identifier.replace('"', "\"\""))
 }
 
+fn quote_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
 fn table_not_found(table_name: &str) -> ProtocolError {
     ProtocolError::new(
         ErrorKind::ResourceNotFoundException,
@@ -970,18 +1002,353 @@ fn serde_error(error: serde_json::Error) -> ProtocolError {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use rustdb_protocol::{IndexKind, KeyType};
+
     use super::*;
+
+    static NEXT_TEST_SCHEMA: AtomicUsize = AtomicUsize::new(1);
 
     #[test]
     fn storage_trait_contract_when_postgres_is_configured() {
-        let Some(url) = std::env::var("RUSTDB_POSTGRES_URL").ok() else {
-            eprintln!("skipping Postgres contract test; RUSTDB_POSTGRES_URL is not set");
+        let Some(schema) = TestSchema::new() else {
             return;
         };
-        let schema = format!("rustdb_test_{}", std::process::id());
-        let mut storage = PostgresStorage::open_with_schema(&url, &schema).unwrap();
-        storage.reset_storage().unwrap();
+        let mut storage = schema.open();
         rustdb_storage::test_support::run_storage_contract(&mut storage);
+    }
+
+    #[test]
+    fn stream_sequence_is_monotonic_and_reset_is_deterministic() {
+        let Some(schema) = TestSchema::new() else {
+            return;
+        };
+        let mut storage = schema.open();
+
+        storage.create_table(table_with_sort("StreamA")).unwrap();
+        storage.create_table(table_with_sort("StreamB")).unwrap();
+        append_insert(&mut storage, "StreamA", "a", "1");
+        append_insert(&mut storage, "StreamB", "b", "1");
+        storage.delete_table("StreamA").unwrap();
+        append_insert(&mut storage, "StreamB", "b", "2");
+
+        let records = storage.stream_records("StreamB").unwrap().output;
+        assert_eq!(stream_sequences(&records), vec!["2", "3"]);
+
         storage.reset_storage().unwrap();
+        storage.create_table(table_with_sort("StreamC")).unwrap();
+        append_insert(&mut storage, "StreamC", "c", "1");
+        let records = storage.stream_records("StreamC").unwrap().output;
+        assert_eq!(stream_sequences(&records), vec!["1"]);
+    }
+
+    #[test]
+    fn ttl_and_stream_state_survive_reopen() {
+        let Some(schema) = TestSchema::new() else {
+            return;
+        };
+        {
+            let mut storage = schema.open();
+            storage.create_table(table_with_sort("Runtime")).unwrap();
+            storage
+                .set_ttl_config(
+                    "Runtime",
+                    TtlConfig {
+                        attribute_name: "expires_at".to_string(),
+                        enabled: true,
+                    },
+                )
+                .unwrap();
+            append_insert(&mut storage, "Runtime", "user#1", "1");
+        }
+
+        let storage = schema.open();
+        assert_eq!(
+            storage.ttl_config("Runtime").unwrap().output,
+            Some(TtlConfig {
+                attribute_name: "expires_at".to_string(),
+                enabled: true,
+            })
+        );
+        let records = storage.stream_records("Runtime").unwrap().output;
+        assert_eq!(stream_sequences(&records), vec!["1"]);
+        assert_eq!(records[0].table_name, "Runtime");
+    }
+
+    #[test]
+    fn schemas_are_isolated() {
+        let Some(left_schema) = TestSchema::new() else {
+            return;
+        };
+        let Some(right_schema) = TestSchema::new() else {
+            return;
+        };
+        let mut left = left_schema.open();
+        let mut right = right_schema.open();
+
+        left.create_table(table_with_sort("Shared")).unwrap();
+        right.create_table(table_with_sort("Shared")).unwrap();
+        left.set_ttl_config(
+            "Shared",
+            TtlConfig {
+                attribute_name: "left_ttl".to_string(),
+                enabled: true,
+            },
+        )
+        .unwrap();
+        right
+            .set_ttl_config(
+                "Shared",
+                TtlConfig {
+                    attribute_name: "right_ttl".to_string(),
+                    enabled: false,
+                },
+            )
+            .unwrap();
+
+        put_named_item(&mut left, "Shared", "user#1", "1", "left");
+        put_named_item(&mut right, "Shared", "user#1", "1", "right");
+        append_insert(&mut left, "Shared", "left", "1");
+        append_insert(&mut right, "Shared", "right", "1");
+
+        let key = Key::new(
+            AttributeValue::S("user#1".to_string()),
+            Some(AttributeValue::N("1".to_string())),
+        );
+        assert_eq!(
+            left.get_item("Shared", &key).unwrap().output.unwrap()["name"],
+            AttributeValue::S("left".to_string())
+        );
+        assert_eq!(
+            right.get_item("Shared", &key).unwrap().output.unwrap()["name"],
+            AttributeValue::S("right".to_string())
+        );
+        assert_eq!(
+            left.ttl_config("Shared")
+                .unwrap()
+                .output
+                .unwrap()
+                .attribute_name,
+            "left_ttl"
+        );
+        assert_eq!(
+            right
+                .ttl_config("Shared")
+                .unwrap()
+                .output
+                .unwrap()
+                .attribute_name,
+            "right_ttl"
+        );
+        assert_eq!(
+            left.stream_records("Shared").unwrap().output[0].keys["pk"],
+            AttributeValue::S("left".to_string())
+        );
+        assert_eq!(
+            right.stream_records("Shared").unwrap().output[0].keys["pk"],
+            AttributeValue::S("right".to_string())
+        );
+    }
+
+    #[test]
+    fn table_and_index_names_support_dynamodb_punctuation() {
+        let Some(schema) = TestSchema::new() else {
+            return;
+        };
+        let mut storage = schema.open();
+        let table_name = "Table.Name_1-2";
+        let index_name = "By.Email_1-2";
+        storage
+            .create_table(table_with_index(table_name, index_name))
+            .unwrap();
+
+        let item = item([
+            ("pk", AttributeValue::S("user#1".to_string())),
+            ("sk", AttributeValue::S("profile".to_string())),
+            ("email", AttributeValue::S("ada@example.com".to_string())),
+            ("created", AttributeValue::N("1".to_string())),
+            ("name", AttributeValue::S("Ada".to_string())),
+        ]);
+        storage
+            .put_item(
+                table_name,
+                Key::new(item["pk"].clone(), Some(item["sk"].clone())),
+                item,
+            )
+            .unwrap();
+
+        assert_eq!(storage.list_tables().unwrap().output, vec![table_name]);
+        let page = storage
+            .query(
+                table_name,
+                Some(index_name),
+                &AttributeValue::S("ada@example.com".to_string()),
+                None,
+                true,
+                None,
+                None,
+            )
+            .unwrap()
+            .output;
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0]["name"], AttributeValue::S("Ada".to_string()));
+    }
+
+    #[test]
+    fn incompatible_schema_version_is_rejected() {
+        let Some(schema) = TestSchema::new() else {
+            return;
+        };
+        let _storage = schema.open();
+        let mut client = Client::connect(&schema.url, NoTls).unwrap();
+        client
+            .execute(
+                &format!(
+                    "UPDATE {}._config SET value = '999' WHERE key = 'schema_version'",
+                    quote_ident(&schema.name)
+                ),
+                &[],
+            )
+            .unwrap();
+
+        let error = match PostgresStorage::open_with_schema(&schema.url, &schema.name) {
+            Ok(_) => panic!("incompatible schema version should be rejected"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind, ErrorKind::InternalServerError);
+        assert!(
+            error
+                .message
+                .contains("Unsupported Postgres schema version")
+        );
+    }
+
+    struct TestSchema {
+        url: String,
+        name: String,
+    }
+
+    impl TestSchema {
+        fn new() -> Option<Self> {
+            let Some(url) = std::env::var("RUSTDB_POSTGRES_URL").ok() else {
+                eprintln!("skipping Postgres test; RUSTDB_POSTGRES_URL is not set");
+                return None;
+            };
+            let name = format!(
+                "rustdb_test_{}_{}",
+                std::process::id(),
+                NEXT_TEST_SCHEMA.fetch_add(1, Ordering::SeqCst)
+            );
+            let schema = Self { url, name };
+            schema.drop_schema();
+            Some(schema)
+        }
+
+        fn open(&self) -> PostgresStorage {
+            PostgresStorage::open_with_schema(&self.url, &self.name).unwrap()
+        }
+
+        fn drop_schema(&self) {
+            if let Ok(mut client) = Client::connect(&self.url, NoTls) {
+                let _ = client.batch_execute(&format!(
+                    "DROP SCHEMA IF EXISTS {} CASCADE",
+                    quote_ident(&self.name)
+                ));
+            }
+        }
+    }
+
+    impl Drop for TestSchema {
+        fn drop(&mut self) {
+            self.drop_schema();
+        }
+    }
+
+    fn table_with_sort(name: &str) -> TableDefinition {
+        TableDefinition::active(
+            name,
+            KeySchema {
+                partition_key: "pk".to_string(),
+                partition_key_type: KeyType::S,
+                sort_key: Some("sk".to_string()),
+                sort_key_type: Some(KeyType::N),
+            },
+        )
+    }
+
+    fn table_with_index(name: &str, index_name: &str) -> TableDefinition {
+        let mut table = TableDefinition::active(
+            name,
+            KeySchema {
+                partition_key: "pk".to_string(),
+                partition_key_type: KeyType::S,
+                sort_key: Some("sk".to_string()),
+                sort_key_type: Some(KeyType::S),
+            },
+        );
+        table.global_secondary_indexes = vec![SecondaryIndexDefinition {
+            name: index_name.to_string(),
+            kind: IndexKind::Global,
+            key_schema: KeySchema {
+                partition_key: "email".to_string(),
+                partition_key_type: KeyType::S,
+                sort_key: Some("created".to_string()),
+                sort_key_type: Some(KeyType::N),
+            },
+            projection: IndexProjection::Include(vec!["name".to_string()]),
+        }];
+        table
+    }
+
+    fn put_named_item(
+        storage: &mut PostgresStorage,
+        table_name: &str,
+        pk: &str,
+        sk: &str,
+        name: &str,
+    ) {
+        let item = item([
+            ("pk", AttributeValue::S(pk.to_string())),
+            ("sk", AttributeValue::N(sk.to_string())),
+            ("name", AttributeValue::S(name.to_string())),
+        ]);
+        storage
+            .put_item(
+                table_name,
+                Key::new(item["pk"].clone(), Some(item["sk"].clone())),
+                item,
+            )
+            .unwrap();
+    }
+
+    fn append_insert(storage: &mut PostgresStorage, table_name: &str, pk: &str, sk: &str) {
+        storage
+            .append_stream_record(StreamRecordDraft {
+                event_name: rustdb_protocol::StreamEventName::Insert,
+                table_name: table_name.to_string(),
+                keys: item([
+                    ("pk", AttributeValue::S(pk.to_string())),
+                    ("sk", AttributeValue::N(sk.to_string())),
+                ]),
+                old_image: None,
+                new_image: Some(item([("name", AttributeValue::S("Ada".to_string()))])),
+            })
+            .unwrap();
+    }
+
+    fn stream_sequences(records: &[StreamRecord]) -> Vec<&str> {
+        records
+            .iter()
+            .map(|record| record.sequence_number.as_str())
+            .collect()
+    }
+
+    fn item(values: impl IntoIterator<Item = (&'static str, AttributeValue)>) -> AttributeMap {
+        values
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value))
+            .collect::<BTreeMap<_, _>>()
     }
 }
