@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/crypto",
+    "crates/node-protocol",
     "crates/protocol",
     "crates/storage",
     "crates/storage-memory",

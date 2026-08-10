@@ -607,6 +607,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustdb-node-protocol"
+version = "0.2.0"
+dependencies = [
+ "rustdb-protocol",
+ "rustdb-storage",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "rustdb-protocol"
 version = "0.2.0"
 dependencies = [
