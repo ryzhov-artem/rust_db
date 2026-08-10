@@ -2,6 +2,7 @@
 members = [
     "crates/crypto",
     "crates/node-protocol",
+    "crates/node",
     "crates/protocol",
     "crates/storage",
     "crates/storage-memory",
