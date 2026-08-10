@@ -43,9 +43,12 @@ to be investigated.
   `TransactGetItems`, and `TransactWriteItems`.
 - Local TTL utilities: `UpdateTimeToLive`, `DescribeTimeToLive`, and
   deterministic `SweepTimeToLive`.
-- Local single-shard stream utilities backed by in-process state:
+- Local single-shard stream utilities backed by storage state:
   `ListStreams`, `DescribeStream`, `GetShardIterator`, and `GetRecords`.
 - Consumed-capacity response fields based on local item-size estimates.
+- Internal storage-node prototype crates for a SQLite-backed `rustdb-node`
+  service and a synchronous `RemoteStorage` client. These are not part of the
+  public DynamoDB API, and table routing is not wired into `rustdb-server` yet.
 
 ## Quick start
 
@@ -53,6 +56,12 @@ Install the server binary from Git:
 
 ```bash
 cargo install --git https://github.com/ryzhov-artem/rust_db.git rustdb-server
+```
+
+Install the internal storage-node binary from Git:
+
+```bash
+cargo install --git https://github.com/ryzhov-artem/rust_db.git rustdb-server --bin rustdb-node
 ```
 
 Start with default settings:
@@ -140,6 +149,14 @@ requests. The engine applies the implemented validation and operation
 semantics. Storage is accessed through a trait, with memory and SQLite
 implementations behind it.
 
+The experimental node path is separate from the public API:
+
+```text
+RemoteStorage -> RustDB node protocol DTOs -> rustdb-node HTTP service -> SQLite backend
+```
+
+Routing from `rustdb-server` to remote nodes is a later step.
+
 ## Workspace layout
 
 The main implementation lives in the Rust workspace under `rustdb/`. Related
@@ -151,6 +168,9 @@ test tooling lives at the repository root:
   shared storage types.
 - `crates/storage-memory` - deterministic in-memory backend.
 - `crates/storage-sqlite` - persistent SQLite backend.
+- `crates/node-protocol` - internal RustDB node DTOs.
+- `crates/node` - `rustdb-node` internal storage-node service.
+- `crates/storage-remote` - synchronous storage client for `rustdb-node`.
 - `crates/engine` - implemented table, item, query, scan, expression, batch,
   transaction, stream, TTL, and utility semantics.
 - `crates/http` - Axum HTTP adapter and compatibility modes.
@@ -159,7 +179,7 @@ test tooling lives at the repository root:
   benchmark scripts.
 
 The repository root contains a thin Cargo package so `cargo install --git` can
-install `rustdb-server` directly.
+install `rustdb-server` directly and can select `rustdb-node` with `--bin`.
 
 ## Storage backends
 
