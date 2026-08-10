@@ -4,6 +4,7 @@ members = [
     "crates/node-protocol",
     "crates/node",
     "crates/protocol",
+    "crates/storage-remote",
     "crates/storage",
     "crates/storage-memory",
     "crates/storage-sqlite",

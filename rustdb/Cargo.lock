@@ -673,6 +673,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustdb-storage-remote"
+version = "0.2.0"
+dependencies = [
+ "rustdb-node",
+ "rustdb-node-protocol",
+ "rustdb-protocol",
+ "rustdb-storage",
+ "rustdb-storage-sqlite",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "rustdb-storage-sqlite"
 version = "0.2.0"
 dependencies = [
