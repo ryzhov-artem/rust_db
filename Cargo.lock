@@ -605,6 +605,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustdb-node"
+version = "0.2.0"
+dependencies = [
+ "axum",
+ "rustdb-node-protocol",
+ "rustdb-protocol",
+ "rustdb-storage",
+ "rustdb-storage-sqlite",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "rustdb-node-protocol"
+version = "0.2.0"
+dependencies = [
+ "rustdb-protocol",
+ "rustdb-storage",
+ "serde",
+]
+
+[[package]]
 name = "rustdb-protocol"
 version = "0.2.0"
 dependencies = [
@@ -620,6 +646,7 @@ dependencies = [
  "rustdb-crypto",
  "rustdb-engine",
  "rustdb-http",
+ "rustdb-node",
  "rustdb-storage-memory",
  "rustdb-storage-sqlite",
  "tokio",
@@ -800,6 +827,7 @@ version = "1.52.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8fc7f01b389ac15039e4dc9531aa973a135d7a4135281b12d7c1bc79fd57fffe"
 dependencies = [
+ "bytes",
  "libc",
  "mio",
  "pin-project-lite",
