@@ -49,7 +49,47 @@ to be investigated.
 
 ## Quick start
 
-Install the server binary from Git:
+If you already have a server, check `rustdb-server serve --help` for
+`--admin-api`. Enable it on loopback to use `rustdbctl`. A successful `GET /`
+only confirms that the server is running.
+
+### Server and CLI on Debian 13 ARM64
+
+Configure the [signed Trixie repository](https://apt.ryzhov.website/) and install
+`rdynamo` for the tested RustDB server and `rustdbctl` pair (both 3.0.0).
+Start a separate in-memory instance on loopback and stop it with Ctrl+C
+when you finish testing.
+
+```bash
+sudo apt update
+sudo apt install rdynamo
+/usr/bin/rustdb-server serve --host 127.0.0.1 --port 18002 --admin-api
+```
+
+In a second terminal, use the packaged CLI explicitly so a Cargo installation
+earlier in `PATH` cannot shadow it.
+
+```bash
+/usr/bin/rustdbctl --endpoint http://127.0.0.1:18002 health
+/usr/bin/rustdbctl --endpoint http://127.0.0.1:18002 checksum status
+```
+
+### Standalone client from crates.io
+
+[`rustdb-cli` 2.0.0](https://crates.io/crates/rustdb-cli/2.0.0) installs only
+`rustdbctl`. Its `health`, `metrics` and `events` commands work with servers
+2.0.0 and 3.0.0 running with `--admin-api`. Use the 3.0.0 pair above for
+`checksum status`. To try both clients side by side, use a separate Cargo root.
+
+```bash
+cargo install --locked rustdb-cli --version 2.0.0 --root "$HOME/.local/rustdb-cli-2"
+"$HOME/.local/rustdb-cli-2/bin/rustdbctl" --endpoint http://127.0.0.1:18002 health
+```
+
+### Server from Git
+
+The server on `main` (0.2.0) has no admin routes, so `rustdbctl health`
+returns HTTP 404. Use the `curl` health check below.
 
 ```bash
 cargo install --git https://github.com/ryzhov-artem/rust_db.git rustdb-server
