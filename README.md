@@ -49,31 +49,115 @@ to be investigated.
 
 ## Quick start
 
-Install the server binary from Git:
+| Installation | What you get |
+| --- | --- |
+| [crates.io](https://crates.io/crates/rustdb-cli/2.0.0) · `cargo install --locked rustdb-cli --version 2.0.0` | Only `rustdbctl` 2.0.0, a standalone diagnostic client. You need a separate database server. |
+| [Signed Debian 13 (Trixie) ARM64 repository](https://apt.ryzhov.website/) · `rdynamo` | System-wide `rustdb-server` and `rustdbctl`. The tested pair is 3.0.0. |
+| [Git revision `fd20edd`](https://github.com/ryzhov-artem/rust_db/tree/fd20edd310af24ca383963740689d7f5d6fd6931) · `--bin rustdb-server` | Cargo builds `rustdb-server` 2.0.0 from the pinned Git source. Only the standalone client above comes from crates.io. |
+
+### System-wide Debian installation
+
+Configure the [signed Trixie repository](https://apt.ryzhov.website/) first.
+Installing `rdynamo` may configure the `rdynamo-server` systemd service.
+Skip this step if you only want the temporary Cargo test below.
 
 ```bash
-cargo install --git https://github.com/ryzhov-artem/rust_db.git rustdb-server
+sudo apt update
+sudo apt install rdynamo
+/usr/bin/rustdb-server --version
+/usr/bin/rustdbctl --version
 ```
 
-Start with default settings:
+### Isolated in-memory test
+
+Choose **one** pair below. Make sure port 18002 is free. Wait for terminal A
+to show `http://127.0.0.1:18002` before running the client in terminal B.
+Omitting `--db-path` keeps test data in memory. The explicit paths bypass
+`PATH` so you know which client runs.
+
+When finished, press **Ctrl+C in terminal A** to stop only the foreground
+test server. This discards the in-memory data.
+
+#### Cargo client and Git server (2.0.0)
+
+On December 22, 2026, installing the Git package on Fedora 45 under QEMU
+failed with a `rustdbctl` name collision. Cargo found
+two binary targets in the [root package](https://github.com/ryzhov-artem/rust_db/blob/fd20edd310af24ca383963740689d7f5d6fd6931/Cargo.toml)
+(`rustdb-server` and `rustdbctl`). Even though the CLI target requires the
+`cli` feature, Cargo checked its name against the crates.io client already
+in the same install root. `--bin rustdb-server` preserves that client.
+
+In **terminal A** (Bash), install both tools in a temporary directory.
+The `printf` command prints the assignment to copy into terminal B.
 
 ```bash
-rustdb-server serve
+LAB="$(mktemp -d)"
+cargo install --locked rustdb-cli --version 2.0.0 --root "$LAB/cargo"
+cargo install --locked \
+  --root "$LAB/cargo" \
+  --git https://github.com/ryzhov-artem/rust_db.git \
+  --rev fd20edd310af24ca383963740689d7f5d6fd6931 \
+  --bin rustdb-server rustdb-server
+
+printf 'LAB=%q\n' "$LAB"
+"$LAB/cargo/bin/rustdb-server" serve --host 127.0.0.1 --port 18002 --admin-api
 ```
 
-Bind explicitly to localhost port 8002:
+In **terminal B** (Bash), paste and run the printed `LAB=...` line first.
+Then run the standalone client.
 
 ```bash
-rustdb-server serve --host 127.0.0.1 --port 8002
+"$LAB/cargo/bin/rustdbctl" --endpoint http://127.0.0.1:18002 health
+"$LAB/cargo/bin/rustdbctl" --endpoint http://127.0.0.1:18002 metrics
+"$LAB/cargo/bin/rustdbctl" --endpoint http://127.0.0.1:18002 events
 ```
 
-Use persistent SQLite storage:
+#### Packaged server and client (3.0.0)
+
+In **terminal A**, start a separate foreground process without changing
+the systemd service.
 
 ```bash
-rustdb-server serve --db-path data/rustdb.sqlite
+/usr/bin/rustdb-server serve --host 127.0.0.1 --port 18002 --admin-api
 ```
 
-Check the health endpoint:
+In **terminal B**, use the packaged client. Run `checksum status` only with
+the verified 3.0.0 server and client pair.
+
+```bash
+/usr/bin/rustdbctl --endpoint http://127.0.0.1:18002 health
+/usr/bin/rustdbctl --endpoint http://127.0.0.1:18002 metrics
+/usr/bin/rustdbctl --endpoint http://127.0.0.1:18002 events
+/usr/bin/rustdbctl --endpoint http://127.0.0.1:18002 checksum status
+```
+
+### Admin API compatibility
+
+On Debian 13 ARM64, both clients (2.0.0 and 3.0.0) passed `health`, `metrics`
+and `events` against both servers (2.0.0 and 3.0.0) with `--admin-api` enabled.
+The 3.0.0 pair also passed `checksum status`.
+
+For an existing installation, check `rustdb-server serve --help` for
+`--admin-api`. In the Cargo test, `health` reports `"admin_api": true` and
+`"storage": "memory"`.
+
+HTTP 200 on `GET /` only confirms that the root endpoint responds. The older
+[`main` server (0.2.0)](https://github.com/ryzhov-artem/rust_db/tree/927dea71e660d320e9dad50a63b2990f6437e5bb)
+lacks admin routes. It returned HTTP 404 for admin requests, as did servers
+2.0.0 and 3.0.0 started without `--admin-api`, even when `GET /` returned 200.
+
+### Default endpoint for the SDK examples
+
+The examples below use the default address `127.0.0.1:8002`. If RustDB
+is already listening there, skip the startup command. Otherwise, in the
+shell where you set `LAB`, run the Git build (or substitute
+`/usr/bin/rustdb-server` for the Debian build).
+
+```bash
+"$LAB/cargo/bin/rustdb-server" serve --host 127.0.0.1 --port 8002
+```
+
+Check the root endpoint from another terminal.
 
 ```bash
 curl http://127.0.0.1:8002/
